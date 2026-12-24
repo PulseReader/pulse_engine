@@ -71,7 +71,7 @@ pub(crate) struct Window {
     pub start: usize,
     pub end: usize,
     pub latest: bool,
-    pub first: Option<LineId>,
+    pub mark: Option<(LineId, usize)>,
 }
 
 impl Default for Window {
@@ -80,7 +80,7 @@ impl Default for Window {
             start: 0,
             end: 0,
             latest: true,
-            first: None,
+            mark: None,
         }
     }
 }
@@ -492,11 +492,11 @@ impl Session {
     }
 
     pub fn overview(&self) -> Overview {
-        let lines = self.store.entries();
-        let span = lines
+        let span = self
+            .store
             .first()
-            .zip(lines.last())
-            .map(|(first, last)| (first.id.at, last.id.at));
+            .zip(self.store.last())
+            .map(|(first, last)| (first.at, last.at));
         let (start, end) = span.map_or((0, 0), |(start, end)| (start, end.saturating_add(1)));
         let width = (end.saturating_sub(start) / BINS).saturating_add(1);
         let count = (end.saturating_sub(start).max(1) as u64).div_ceil(width as u64) as usize;
@@ -509,16 +509,18 @@ impl Session {
             .collect();
         let mut tallies: Vec<(FileId, Tally)> = Vec::new();
         let mut last = 0;
-        for line in lines {
-            let file = line.id.file_id();
+        let together =
+            |first: i64, last: i64| first.saturating_sub(start) / width == (last - start) / width;
+        self.store.tally(together, |held| {
+            let file = held.file;
             if tallies.get(last).is_none_or(|(held, _)| *held != file) {
                 last = match tallies.iter().position(|(held, _)| *held == file) {
                     Some(found) => found,
                     None => {
                         let tally = Tally {
                             lines: 0,
-                            start: line.id.at,
-                            end: line.id.at,
+                            start: held.first,
+                            end: held.last,
                             bins: vec![Bin::default(); count],
                         };
                         tallies.push((file, tally));
@@ -527,16 +529,18 @@ impl Session {
                 };
             }
             let tally = &mut tallies[last].1;
-            tally.lines += 1;
-            tally.end = line.id.at;
+            tally.lines += held.lines;
+            tally.start = tally.start.min(held.first);
+            tally.end = tally.end.max(held.last);
             if let Some(bin) = tally
                 .bins
-                .get_mut((line.id.at.saturating_sub(start) / width) as usize)
+                .get_mut((held.first.saturating_sub(start) / width) as usize)
             {
-                bin.total += 1;
-                bin.errors += u32::from(errors[line.severity()]);
+                let lines = held.lines as u32;
+                bin.total += lines;
+                bin.errors += lines * u32::from(errors[held.severity]);
             }
-        }
+        });
         let files: HashMap<FileId, Tally> = tallies.into_iter().collect();
         let sources = self
             .sources

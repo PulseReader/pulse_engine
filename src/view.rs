@@ -6,7 +6,10 @@ use std::{
 
 use pulse_core::{Counts, Filter, LevelSet, LineId, Matcher, Row};
 
-use crate::store::{Cursor, Store};
+use crate::{
+    disk::Column,
+    store::{Cursor, Store},
+};
 
 const CHECK_EVERY: usize = 4_096;
 const MARKER: u32 = 1 << 31;
@@ -23,10 +26,10 @@ pub(crate) struct View {
     pub number: u64,
     pub filter: Filter,
     matcher: Matcher,
-    marks: Vec<u16>,
+    marks: Column<u16>,
     levels: Vec<usize>,
     hits: usize,
-    rows: Vec<u32>,
+    rows: Column<u32>,
     markers: Vec<usize>,
 }
 
@@ -48,28 +51,29 @@ impl View {
             number,
             matcher: matcher(&filter, from.fields),
             filter,
-            marks: Vec::new(),
+            marks: Column::default(),
             levels: vec![0; from.levels.iter().len()],
             hits: 0,
-            rows: Vec::new(),
+            rows: Column::default(),
             markers: Vec::new(),
         }
     }
 
     pub fn reset(&mut self, from: &Lines) {
         self.matcher = matcher(&self.filter, from.fields);
-        self.marks.clear();
-        self.rows.clear();
+        self.marks = Column::default();
+        self.rows = Column::default();
         self.markers.clear();
         self.levels = vec![0; from.levels.iter().len()];
         self.hits = 0;
     }
 
     fn judge(&self, from: &Lines, at: usize, cursor: &mut Cursor) -> u16 {
-        let id = from.store.id(at);
-        let severity = from.store.severity(at);
+        let entry = from.store.entry_with(at, cursor);
+        let id = entry.id;
+        let severity = from.store.severity(entry);
         let verdict = if self.matcher.reads_text() {
-            let record = from.store.record(at, cursor);
+            let record = from.store.record(entry, cursor);
             self.matcher
                 .judge_parts(id, severity, record.message, &record.fields, from.levels)
         } else {
@@ -101,7 +105,7 @@ impl View {
         }
     }
 
-    fn take(&mut self, from: &Lines, at: usize, mark: u16) {
+    fn take(&mut self, from: &Lines, at: usize, mark: u16, cursor: &mut Cursor) {
         self.marks.push(mark);
         if mark == 0 {
             return;
@@ -111,7 +115,11 @@ impl View {
             return;
         }
         self.rows.push(at as u32);
-        if from.markers.contains_key(&from.store.id(at)) {
+        if !from.markers.is_empty()
+            && from
+                .markers
+                .contains_key(&from.store.entry_with(at, cursor).id)
+        {
             self.markers.push(self.rows.len());
             self.rows.push(at as u32 | MARKER);
         }
@@ -129,10 +137,11 @@ impl View {
         stale: impl Fn() -> bool,
     ) -> Option<usize> {
         let changed = changed.min(self.marks.len()).min(from.store.len());
-        for mark in self.marks.split_off(changed) {
-            self.count(mark, false);
+        for at in changed..self.marks.len() {
+            self.count(self.marks.get(at), false);
         }
-        let keep = self.rows.partition_point(|row| position(*row) < changed);
+        self.marks.truncate(changed);
+        let keep = self.rows.partition_point(|row| position(row) < changed);
         self.rows.truncate(keep);
         self.markers
             .truncate(self.markers.partition_point(|row| *row < keep));
@@ -142,7 +151,7 @@ impl View {
                 return None;
             }
             let mark = self.judge(from, at, &mut cursor);
-            self.take(from, at, mark);
+            self.take(from, at, mark, &mut cursor);
         }
         Some(keep)
     }
@@ -154,12 +163,12 @@ impl View {
         let mut cursor = Cursor::default();
         for at in 0..count {
             let mark = self.judge(from, at, &mut cursor);
-            self.take(from, at, mark);
+            self.take(from, at, mark, &mut cursor);
         }
         let added = self.rows.len();
-        self.marks.extend(marks);
-        self.rows
-            .extend(rows.into_iter().map(|row| row + count as u32));
+        marks.iter().for_each(|mark| self.marks.push(mark));
+        rows.iter()
+            .for_each(|row| self.rows.push(row + count as u32));
         self.markers
             .extend(markers.into_iter().map(|row| row + added));
         added
@@ -179,31 +188,37 @@ impl View {
 
     pub fn row_of(&self, position_wanted: usize) -> usize {
         self.rows
-            .partition_point(|row| position(*row) < position_wanted)
+            .partition_point(|row| position(row) < position_wanted)
     }
 
     pub fn line_at(&self, row: usize) -> Option<usize> {
-        self.rows.get(row).map(|row| position(*row))
+        (row < self.rows.len()).then(|| position(self.rows.get(row)))
     }
 
-    pub fn line_positions(&self) -> impl Iterator<Item = usize> {
-        self.rows
-            .iter()
-            .filter(|row| *row & MARKER == 0)
-            .map(|row| position(*row))
+    pub fn nth_line(&self, wanted: usize) -> Option<usize> {
+        let (mut low, mut high) = (0, self.markers.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.markers[middle] - middle <= wanted {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        self.line_at(wanted + low)
     }
 
     pub fn rows(&self, from: &Lines, range: Range<usize>) -> Vec<Row> {
         let mut cursor = Cursor::default();
         let end = range.end.min(self.rows.len());
-        self.rows[range.start.min(end)..end]
-            .iter()
+        (range.start.min(end)..end)
             .map(|row| {
-                let at = position(*row);
+                let row = self.rows.get(row);
+                let at = position(row);
                 if row & MARKER == 0 {
                     Row::Line {
                         line: from.store.line(at, &mut cursor),
-                        hit: self.marks[at] & HIT != 0,
+                        hit: self.marks.get(at) & HIT != 0,
                     }
                 } else {
                     let after = from.store.id(at);
@@ -217,9 +232,12 @@ impl View {
     }
 
     pub fn next_hit(&self, from: Option<usize>, forward: bool) -> Option<usize> {
-        let hit = |row: &u32| row & MARKER == 0 && self.marks[position(*row)] & HIT != 0;
         let len = self.rows.len();
-        let wanted = |row: usize| hit(&self.rows[row]).then(|| position(self.rows[row]));
+        let wanted = |row: usize| {
+            let row = self.rows.get(row);
+            let at = position(row);
+            (row & MARKER == 0 && self.marks.get(at) & HIT != 0).then_some(at)
+        };
         match (from, forward) {
             (Some(from), true) => {
                 let start = self.row_of(from + 1);

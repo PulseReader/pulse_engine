@@ -7,8 +7,7 @@ use pulse_core::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Goto {
-    Older,
-    Newer,
+    Row(usize),
     Latest,
     Line(LineId),
 }
@@ -117,6 +116,8 @@ pub enum Update {
         trimmed: usize,
         from: usize,
         rows: Vec<Row>,
+        start: usize,
+        length: usize,
         before: usize,
         total: usize,
         counts: Counts,
@@ -126,6 +127,8 @@ pub enum Update {
         view: u64,
         trimmed: usize,
         rows: Vec<Row>,
+        start: usize,
+        length: usize,
         before: usize,
         total: usize,
         counts: Counts,

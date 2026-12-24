@@ -138,10 +138,9 @@ fn page(
     let mut view = View::new(0, filter, lines);
     view.update_unless(lines, 0, closed)?;
     let counts = view.counts(lines.levels);
-    let found: Vec<_> = view.line_positions().collect();
-    let total = found.len();
+    let total = view.lines();
     let at = match wanted.from {
-        Some(from) => found.partition_point(|at| lines.store.id(*at) < from),
+        Some(from) => view.lines_before(view.row_of(lines.store.before(from))),
         None if wanted.after == 0 => total,
         None => 0,
     };
@@ -151,10 +150,10 @@ fn page(
     Some(Update::Page {
         session,
         request: wanted.request,
-        next: found.get(end).map(|at| lines.store.id(*at)),
-        lines: found[start..end]
-            .iter()
-            .map(|at| lines.store.line(*at, &mut cursor))
+        next: view.nth_line(end).map(|at| lines.store.id(at)),
+        lines: (start..end)
+            .filter_map(|line| view.nth_line(line))
+            .map(|at| lines.store.line(at, &mut cursor))
             .collect(),
         total,
         counts,

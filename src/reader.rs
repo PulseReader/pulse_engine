@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
@@ -10,9 +11,10 @@ use std::{
 };
 
 use pulse_core::{
-    Assembler, CUSTOM_PATTERN, FieldRole, FileId, FileInfo, FileSet, Format, Formats, Line, LineId,
-    Load, Millis, PatternFormat, Place, Problem, ProblemKind, Reader, Source, Splitter, Status,
-    age, dated, first_number, group_files, live_file, rotation, unpacked_name,
+    Assembler, CUSTOM_PATTERN, Days, FieldRole, FileId, FileInfo, FileSet, Format, Formats, Line,
+    LineId, Load, Millis, ParsedField, PatternFormat, Place, Problem, ProblemKind, Reader, Source,
+    Splitter, Status, age, dated, first_number, group_files, leading_clock, live_file, rotation,
+    unpacked_name, without_codes,
 };
 
 use crate::{
@@ -24,6 +26,7 @@ const BLOCK: usize = 64 * 1024;
 const BATCH: usize = 2_000;
 const HEAD: usize = 64;
 const SAMPLE: usize = 20;
+const HEADERS: usize = 3;
 const EARLIER: usize = 10_000;
 const IN_FLIGHT: usize = 16;
 const QUIET: Duration = Duration::from_secs(1);
@@ -201,10 +204,61 @@ fn start_of_last_lines(
     Ok((0, found + 1))
 }
 
+fn likely(
+    formats: &[Arc<dyn Format>],
+    lines: &[Cow<'_, str>],
+    file: &FileInfo,
+) -> Option<Arc<dyn Format>> {
+    let sample = &lines[..lines.len().min(SAMPLE)];
+    let most = |fits: usize| fits > 0 && fits * 2 >= sample.len();
+    let fits: Vec<_> = formats
+        .iter()
+        .map(|format| {
+            let fits = sample
+                .iter()
+                .filter(|line| format.parse(line, file).is_some())
+                .count();
+            (format, fits)
+        })
+        .collect();
+    let read_by_any = sample
+        .iter()
+        .filter(|line| formats.iter().any(|f| f.parse(line, file).is_some()))
+        .count();
+    let headed = || {
+        let counted = formats.iter().map(|format| {
+            let headers = lines
+                .iter()
+                .filter_map(|line| format.parse(line, file))
+                .filter(|parsed| {
+                    let level = |f: &ParsedField| f.role == FieldRole::Level;
+                    parsed.at.is_some() && parsed.fields.iter().any(level)
+                })
+                .count();
+            (format, headers)
+        });
+        counted
+            .rev()
+            .max_by_key(|(_, headers)| *headers)
+            .filter(|(_, headers)| *headers >= HEADERS)
+    };
+    fits.iter()
+        .find(|(_, fits)| most(*fits))
+        .map(|(format, _)| *format)
+        .or_else(|| {
+            most(read_by_any)
+                .then(|| fits.iter().rev().max_by_key(|(_, fits)| *fits))
+                .flatten()
+                .map(|(format, _)| *format)
+        })
+        .or_else(|| headed().map(|(format, _)| format))
+        .cloned()
+}
+
 fn first_since(
     reader: &mut dyn Reader,
     file: &FileInfo,
-    formats: &Formats,
+    time_of: &dyn Fn(u64, &str) -> Option<Millis>,
     from: u64,
     cutoff: Millis,
     control: &Control,
@@ -213,11 +267,7 @@ fn first_since(
     let mut splitter = Splitter::at(from);
     let mut found = None;
     let mut look = |offset: u64, text: std::borrow::Cow<'_, str>| {
-        let time = found
-            .is_none()
-            .then(|| formats.read(&text, file))
-            .flatten()
-            .and_then(|(_, parsed)| parsed.at);
+        let time = found.is_none().then(|| time_of(offset, &text)).flatten();
         if time.is_some_and(|time| time >= cutoff) {
             found = Some(offset);
         }
@@ -242,13 +292,10 @@ fn first_since(
 fn start_of_time(
     reader: &mut dyn Reader,
     file: &FileInfo,
-    formats: &Formats,
+    time_of: &dyn Fn(u64, &str) -> Option<Millis>,
     cutoff: Millis,
     control: &Control,
 ) -> Result<u64, Problem> {
-    if formats.preferred().is_none() {
-        return Ok(0);
-    }
     let mut buffer = vec![0; BLOCK];
     let mut at = file.size;
     while at > 0 {
@@ -266,10 +313,9 @@ fn start_of_time(
         let mut offset = at + skip as u64;
         for line in buffer[skip..read].split_inclusive(|b| *b == b'\n') {
             let text = String::from_utf8_lossy(line);
-            let read = formats.read(text.trim_end(), file);
-            if let Some(time) = read.and_then(|(_, parsed)| parsed.at) {
+            if let Some(time) = time_of(offset, text.trim_end()) {
                 if time < cutoff {
-                    return first_since(reader, file, formats, offset, cutoff, control);
+                    return first_since(reader, file, time_of, offset, cutoff, control);
                 }
                 break;
             }
@@ -429,19 +475,19 @@ impl Job {
         let custom = PatternFormat::new(&self.pattern)
             .ok()
             .map(|format| Arc::new(format) as Arc<dyn Format>);
+        let all: Vec<_> = self.formats.iter().chain(&custom).cloned().collect();
         let others: Vec<_> = custom.iter().chain(&self.formats).cloned().collect();
-        if let Some(name) = &self.source.format {
+        let chosen = self.source.format.as_ref().and_then(|name| {
             if name.eq_ignore_ascii_case(CUSTOM_PATTERN) {
-                return Ok(Formats::new(custom, others));
+                Some(custom.clone())
+            } else {
+                self.formats
+                    .iter()
+                    .find(|format| format.name().eq_ignore_ascii_case(name))
+                    .cloned()
+                    .map(Some)
             }
-            let chosen = self
-                .formats
-                .iter()
-                .find(|format| format.name().eq_ignore_ascii_case(name));
-            if let Some(chosen) = chosen {
-                return Ok(Formats::new(Some(chosen.clone()), others));
-            }
-        }
+        });
         let mut buffer = vec![0; BLOCK];
         let mut sampled = None;
         for file in set.files.iter().rev().filter(|file| file.size > 0) {
@@ -455,41 +501,22 @@ impl Job {
             }
         }
         let Some((file, read)) = sampled else {
-            return Ok(Formats::new(None, others));
+            return Ok(Formats::new(chosen.flatten(), others).by_days(true));
         };
         let text = String::from_utf8_lossy(&buffer[..read]);
-        let sample: Vec<_> = text
+        let lines: Vec<_> = text
             .lines()
+            .map(without_codes)
             .filter(|line| !line.trim().is_empty() && !line.starts_with([' ', '\t']))
-            .take(SAMPLE)
             .collect();
-        let most = |fits: usize| fits > 0 && fits * 2 >= sample.len();
-        let fits: Vec<_> = self
-            .formats
-            .iter()
-            .chain(custom.iter())
-            .map(|format| {
-                let fits = sample
-                    .iter()
-                    .filter(|line| format.parse(line, file).is_some())
-                    .count();
-                (format, fits)
+        let preferred = chosen.unwrap_or_else(|| likely(&all, &lines, file));
+        let dated = preferred.as_ref().is_some_and(|format| {
+            lines.iter().any(|line| {
+                leading_clock(line).is_none()
+                    && format.parse(line, file).is_some_and(|p| p.at.is_some())
             })
-            .collect();
-        let read_by_any = sample
-            .iter()
-            .filter(|line| others.iter().any(|f| f.parse(line, file).is_some()))
-            .count();
-        let preferred = fits
-            .iter()
-            .find(|(_, fits)| most(*fits))
-            .or_else(|| {
-                most(read_by_any)
-                    .then(|| fits.iter().rev().max_by_key(|(_, fits)| *fits))
-                    .flatten()
-            })
-            .map(|(format, _)| (*format).clone());
-        Ok(Formats::new(preferred, others))
+        });
+        Ok(Formats::new(preferred, others).by_days(!dated))
     }
 
     fn assembler(&self, formats: Formats) -> Assembler {
@@ -511,6 +538,7 @@ impl Job {
                 name: file.name.clone(),
             });
         }
+        let mut assembler = self.assembler(formats);
         let cutoff = match self.source.load {
             Load::Last(length) => Some(now() - length),
             _ => None,
@@ -537,7 +565,14 @@ impl Job {
                 match jumpable(reader, file) {
                     Ok(Some(whole)) => {
                         if let Some(cutoff) = cutoff {
-                            start = start_of_time(reader, &whole, &formats, cutoff, &self.control)?;
+                            if !assembler.is_undecided() {
+                                self.survey(reader, &mut assembler, &whole, *number, 0)?;
+                                let time_of = |offset, text: &str| {
+                                    assembler.time_of(&whole, *number, offset, text)
+                                };
+                                start =
+                                    start_of_time(reader, &whole, &time_of, cutoff, &self.control)?;
+                            }
                         } else {
                             let (at, found) = start_of_last_lines(
                                 reader,
@@ -562,6 +597,11 @@ impl Job {
                     }
                 }
             }
+            if let Err(problem) = self.survey(reader, &mut assembler, file, *number, start)
+                && problem.kind.can_retry()
+            {
+                return Err(problem);
+            }
             if start > 0 {
                 older.push(Older {
                     number: *number,
@@ -578,7 +618,7 @@ impl Job {
         };
         let start = plan.first().map_or(0, |first| first.2);
         let mut state = State {
-            assembler: self.assembler(formats),
+            assembler,
             current: Tracked {
                 number,
                 head: head(reader, &info)?,
@@ -615,6 +655,52 @@ impl Job {
         Ok(state)
     }
 
+    fn survey(
+        &self,
+        reader: &mut dyn Reader,
+        assembler: &mut Assembler,
+        file: &FileInfo,
+        number: u32,
+        from: u64,
+    ) -> Result<(), Problem> {
+        if !assembler.counts_days() {
+            return Ok(());
+        }
+        let end = assembler.days_from(number);
+        if end.is_some_and(|end| from >= end) {
+            return Ok(());
+        }
+        let next = assembler.next_begins(number);
+        let bounded = FileInfo {
+            modified: match (file.modified, next) {
+                (Some(modified), Some(next)) => Some(modified.min(next)),
+                (modified, next) => modified.or(next),
+            },
+            ..file.clone()
+        };
+        let mut days = Days::starting(from);
+        let mut splitter = Splitter::at(from);
+        let mut buffer = vec![0; BLOCK];
+        loop {
+            if self.control.cancelled() {
+                return Err(cancelled());
+            }
+            let room = end.map_or(BLOCK as u64, |end| {
+                end.saturating_sub(splitter.position()).min(BLOCK as u64)
+            });
+            let read = reader.read(file, splitter.position(), &mut buffer[..room as usize])?;
+            if read == 0 {
+                break;
+            }
+            splitter.push(&buffer[..read], |offset, text| {
+                assembler.survey(&mut days, &bounded, offset, &text);
+            });
+        }
+        splitter.finish(|offset, text| assembler.survey(&mut days, &bounded, offset, &text));
+        assembler.add_days(number, days);
+        Ok(())
+    }
+
     fn read_range(
         &self,
         reader: &mut dyn Reader,
@@ -624,6 +710,8 @@ impl Job {
         splitter: &mut Splitter,
         end: Option<u64>,
     ) -> Result<Option<LineId>, Problem> {
+        let from = splitter.position();
+        self.survey(reader, &mut state.assembler, file, number, from)?;
         let mut buffer = vec![0; BLOCK];
         let mut last = None;
         loop {

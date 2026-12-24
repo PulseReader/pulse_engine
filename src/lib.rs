@@ -1,5 +1,6 @@
 mod connect;
 mod diagnostics;
+mod disk;
 mod engine;
 mod message;
 mod parts;

@@ -494,8 +494,10 @@ impl Core {
                 held.start.max(least)
             }
         } else {
-            let start = match held.first.filter(|_| lost) {
-                Some(first) => view.row_of(session.store.before(first)),
+            let start = match held.mark.filter(|_| lost) {
+                Some((line, offset)) => view
+                    .row_of(session.store.before(line))
+                    .saturating_sub(offset),
                 None => held.start,
             };
             start.min(total.saturating_sub(1))
@@ -514,6 +516,8 @@ impl Core {
             trimmed,
             from: from - start,
             rows: view.rows(lines, from..end),
+            start,
+            length: view.len(),
             before: view.lines_before(start),
             total: view.lines(),
             counts: view.counts(lines.levels),
@@ -533,11 +537,14 @@ impl Core {
         let Some(view) = &session.view else {
             return;
         };
+        let middle = start + (end - start) / 2;
         session.window = Window {
             start,
             end,
             latest: end == view.len(),
-            first: view.line_at(start).map(|at| session.store.id(at)),
+            mark: view
+                .line_at(middle)
+                .map(|at| (session.store.id(at), middle - start)),
         };
         let update = update(view, &session.lines());
         self.send(update);
@@ -545,8 +552,7 @@ impl Core {
 
     fn scroll(&mut self, id: SessionId, number: u64, to: Goto) {
         let room = self.window;
-        let step = (room / 2).max(1);
-        let Some(session) = self.sessions.get(&id) else {
+        let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
         let Some(view) = session.view.as_ref().filter(|view| view.number == number) else {
@@ -554,65 +560,35 @@ impl Core {
         };
         let held = session.window;
         let total = view.len();
+        let last_start = total.saturating_sub(room);
+        let around = |row: usize| row.saturating_sub(room / 2).min(last_start);
+        let start = match to {
+            Goto::Row(row) => around(row),
+            Goto::Latest => last_start,
+            Goto::Line(line) => {
+                let row = view.row_of(session.store.before(line));
+                if (held.start..held.end).contains(&row) {
+                    session.window.mark = Some((line, row - held.start));
+                    session.window.latest = false;
+                    return;
+                }
+                around(row)
+            }
+        };
+        let end = total.min(start.saturating_add(room));
         let shown = held.end - held.start;
-        match to {
-            Goto::Older => {
-                if held.start == 0 {
-                    return;
-                }
-                let start = held.start.saturating_sub(step);
-                let end = held.end.min(start.saturating_add(room));
-                self.publish(id, start, end, |view, lines| Update::Earlier {
-                    session: id,
-                    view: number,
-                    trimmed: held.end - end,
-                    rows: view.rows(lines, start..held.start),
-                    before: view.lines_before(start),
-                    total: view.lines(),
-                    counts: view.counts(lines.levels),
-                });
-            }
-            Goto::Newer => {
-                if held.end >= total {
-                    return;
-                }
-                let end = total.min(held.end.saturating_add(step));
-                let start = held.start.max(end.saturating_sub(room));
-                self.publish(id, start, end, |view, lines| Update::Rows {
-                    session: id,
-                    view: number,
-                    trimmed: (start - held.start).min(shown),
-                    from: held.end.max(start) - start,
-                    rows: view.rows(lines, held.end.max(start)..end),
-                    before: view.lines_before(start),
-                    total: view.lines(),
-                    counts: view.counts(lines.levels),
-                });
-            }
-            Goto::Latest | Goto::Line(_) => {
-                let start = match to {
-                    Goto::Line(line) => {
-                        let row = view.row_of(session.store.before(line));
-                        if (held.start..held.end).contains(&row) {
-                            return;
-                        }
-                        row.saturating_sub(room / 2).min(total.saturating_sub(room))
-                    }
-                    _ => total.saturating_sub(room),
-                };
-                let end = total.min(start.saturating_add(room));
-                self.publish(id, start, end, |view, lines| Update::Rows {
-                    session: id,
-                    view: number,
-                    trimmed: shown,
-                    from: 0,
-                    rows: view.rows(lines, start..end),
-                    before: view.lines_before(start),
-                    total: view.lines(),
-                    counts: view.counts(lines.levels),
-                });
-            }
-        }
+        self.publish(id, start, end, |view, lines| Update::Rows {
+            session: id,
+            view: number,
+            trimmed: shown,
+            from: 0,
+            rows: view.rows(lines, start..end),
+            start,
+            length: view.len(),
+            before: view.lines_before(start),
+            total: view.lines(),
+            counts: view.counts(lines.levels),
+        });
     }
 
     fn find_hit(&mut self, id: SessionId, number: u64, from: Option<LineId>, forward: bool) {
@@ -711,7 +687,7 @@ impl Core {
                             .as_ref()
                             .map(|searching| &searching.filter),
                     )
-                    .any(|filter| filter.text.contains('='));
+                    .any(|filter| filter.text.contains(['=', '<', '>']));
                 if session.queue(lines) && typed_field {
                     session.take_pending();
                     let changed = session.reset_view();
@@ -862,6 +838,8 @@ impl Core {
                 view: 0,
                 trimmed: 0,
                 rows: Vec::new(),
+                start: 0,
+                length: 0,
                 before: 0,
                 total: 0,
                 counts: Default::default(),
@@ -871,7 +849,7 @@ impl Core {
         let number = view.number;
         let shown = held.end - held.start;
         let (start, end, sent) = if held.start == 0 {
-            let sent = added.min(room);
+            let sent = added.min(room / 2);
             let start = added - sent;
             let end = (held.end + added).min(start.saturating_add(room));
             (start, end, sent)
@@ -884,6 +862,8 @@ impl Core {
             view: number,
             trimmed,
             rows: view.rows(lines, start..start + sent),
+            start,
+            length: view.len(),
             before: view.lines_before(start),
             total: view.lines(),
             counts: view.counts(lines.levels),

@@ -4,7 +4,7 @@ use pulse_core::{Format, Keeper, Place, Problem, Servers, Workspace};
 
 use crate::Diagnostics;
 
-pub const WINDOW: usize = 20_000;
+pub const WINDOW: usize = 2_000;
 
 pub struct Parts {
     pub this_computer: Arc<dyn Place>,
