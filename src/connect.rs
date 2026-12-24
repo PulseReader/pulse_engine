@@ -51,13 +51,43 @@ impl Connections {
     }
 
     pub fn known(&self) -> Vec<Server> {
+        let added = lock(&self.added);
         let mut known = self.servers.known();
-        for server in lock(&self.added).values() {
-            if known.iter().all(|held| held.name != server.name) {
-                known.push(server.clone());
+        for held in &mut known {
+            if let Some(server) = added.get(&held.name) {
+                *held = server.clone();
             }
         }
+        let mut others: Vec<_> = added
+            .values()
+            .filter(|server| known.iter().all(|held| held.name != server.name))
+            .cloned()
+            .collect();
+        others.sort_by(|a, b| a.name.cmp(&b.name));
+        known.extend(others);
         known
+    }
+
+    pub fn configured(&self, server: &Server) -> bool {
+        self.servers.known().contains(server)
+    }
+
+    pub fn added(&self, name: &str) -> Option<Server> {
+        lock(&self.added).get(name).cloned()
+    }
+
+    pub fn replace(&self, old: &[Server], new: &[Server]) {
+        for gone in old {
+            if new.iter().all(|server| server.name != gone.name) {
+                lock(&self.added).remove(&gone.name);
+                lock(&self.open).remove(&gone.name);
+            }
+        }
+        for server in new {
+            if !old.contains(server) {
+                self.add(server.clone());
+            }
+        }
     }
 
     pub fn add(&self, server: Server) {

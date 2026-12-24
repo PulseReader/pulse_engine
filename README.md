@@ -22,9 +22,33 @@ while let Ok(update) = engine.updates.recv_blocking() {}
 
 Each `Open` adds a session, so several projects can be open at once. Commands and updates that concern one project carry its `session`, and `Close` ends it. SSH connections are shared: two projects on one server sign in once. If the last session that needed a question is closed, `Withdrawn` says to take the question away.
 
+Searches run on their own thread. Until a new `Show` is answered, `Rows` for the view before it can still arrive, so check `view` before drawing. Only the last of several quick searches is answered.
+
+For a `.gz`, `.bz2`, `.xz`, `.zst` or `.lz4` file, a `Reader` returns the unpacked bytes. If it can also read from any point, it says how long they are in `unpacked_size`, and only the lines asked for are read. Otherwise the whole file is read.
+
 The engine does not keep passwords. To remember them, wrap the servers in [pulse_ssh](https://github.com/PulseReader/pulse_ssh)'s `Remembering` before putting them in `Parts`.
 
+`Change` edits projects and sources, and each change is saved through `Parts::keeper`; [pulse_settings](https://github.com/PulseReader/pulse_settings) is the one that saves to disk. A server is saved once `Connect` succeeds, unless it matches one already set up on the computer, and `ForgetServer` removes it. Once a second the engine asks the keeper whether another program has written, and if so sends the new `Workspace`.
+
+The engine also records when a project was made and last opened, when each source was last connected, and the format it was read as (`read_as`). A format you pick yourself stays in `format`. `Workspace::last_connected` gives the latest time among a project's sources.
+
 `updates` must keep being read, because the engine waits when it is full. `stop` tells every thread to end and returns whether they did within the time you give it.
+
+## Large logs
+
+The engine keeps a small record for each line in memory and writes the line's text to a temporary file in `PulseReader/` under the system temp folder. The file is deleted as soon as it is made, so nothing is left behind, but it takes about as much disk space as the logs that were read, and there is no size limit yet. If the disk is full the engine reports `ProblemKind::DiskFull`.
+
+A front end does not get every row. `Parts::window` says how many it wants at a time (`pulse_engine::WINDOW` is 20,000), and `Rows` and `Earlier` carry that window:
+
+- `trimmed` rows left the start (`Rows`) or the end (`Earlier`) of the window.
+- `from` is where the new rows go in what is left, and `before` is how many matching rows are above the window.
+- `total` and `counts` are for the whole view, not only the window.
+
+`Scroll` moves the window: `Older`, `Newer`, `Latest`, or `Line` to bring one line into it. `FindHit` looks for the next or previous match in the whole view and answers with `Hit`; scroll to that line to show it. New lines move the window only while it is at the newest end.
+
+## Diagnostic log
+
+Set `Parts::diagnostics` to `Some(Diagnostics::at(path))` to keep a small file of what went wrong: when the engine started and stopped, the kind of each problem, and which session and source it was. It holds no log text, file names, server names or passwords. At 1 MB it is renamed to `path.1` and started again. On a Mac, `~/Library/Logs/PulseReader/engine.log` is the usual place.
 
 ## Read-only front ends
 
@@ -41,4 +65,7 @@ An MCP server or script can open and search logs without changing anything:
 
 ```sh
 cargo test
+cargo test --release --test soak -- --ignored
 ```
+
+The second command writes and rotates logs for ten minutes and checks that no line is lost or repeated. `PULSE_SOAK_SECONDS` changes how long.

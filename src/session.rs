@@ -7,19 +7,21 @@ use std::{
         mpsc,
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use pulse_core::{
-    Bin, CUSTOM_PATTERN, ERROR_SEVERITY, FieldRole, FileId, FileOverview, Format, LevelSet, Line,
-    LineId, LineStore, Overview, Problem, ProblemKind, ProjectId, Source, SourceId, SourceOverview,
-    Status, Workspace, age, rotation,
+    Bin, CUSTOM_PATTERN, ERROR_SEVERITY, FieldRole, FileId, FileOverview, Filter, Format, LevelSet,
+    Line, LineId, Overview, Problem, ProblemKind, ProjectId, Source, SourceId, SourceOverview,
+    Status, Workspace, age, dated, rotation,
 };
 
 use crate::{
     connect::{Connections, lock},
     engine::Event,
     reader::{Control, FromReader, Job},
+    search::Snapshot,
+    store::Store,
     view::{Lines, View},
 };
 
@@ -54,6 +56,44 @@ pub(crate) struct Running {
     pub loaded: bool,
     pub dead: bool,
     pub retrying: bool,
+    pub live: bool,
+}
+
+pub(crate) struct Searching {
+    pub number: u64,
+    pub filter: Filter,
+    pub from: usize,
+    pub again: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Window {
+    pub start: usize,
+    pub end: usize,
+    pub latest: bool,
+    pub first: Option<LineId>,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            end: 0,
+            latest: true,
+            first: None,
+        }
+    }
+}
+
+impl From<&Session> for Snapshot {
+    fn from(session: &Session) -> Self {
+        Self {
+            store: session.store.clone(),
+            markers: session.markers.clone(),
+            levels: session.levels.clone(),
+            fields: session.fields.clone(),
+        }
+    }
 }
 
 pub(crate) struct Session {
@@ -61,7 +101,9 @@ pub(crate) struct Session {
     selected: Option<Vec<SourceId>>,
     stream: bool,
     pub levels: LevelSet,
-    pub store: LineStore,
+    pub store: Store,
+    pub window: Window,
+    pub trouble: Option<Problem>,
     pub markers: BTreeMap<LineId, Arc<str>>,
     pub fields: HashSet<Arc<str>>,
     pub sources: Vec<Running>,
@@ -69,12 +111,14 @@ pub(crate) struct Session {
     pub pending_since: Option<Instant>,
     pub pending_first: Option<LineId>,
     pub view: Option<View>,
+    pub searching: Option<Searching>,
     pub earlier: HashSet<u64>,
     pub loading_earlier: bool,
     pub ready: bool,
     pub shown: u64,
     pub overview_due: Option<Instant>,
     pub overview_sent: Option<Instant>,
+    pub overview_cost: Duration,
 }
 
 fn roles_of(
@@ -146,6 +190,7 @@ impl Running {
             loaded: false,
             dead: false,
             retrying: false,
+            live: false,
         }
     }
 
@@ -193,7 +238,9 @@ impl Session {
             selected,
             stream,
             levels: LevelSet::default(),
-            store: LineStore::default(),
+            store: Store::default(),
+            window: Window::default(),
+            trouble: None,
             markers: BTreeMap::new(),
             fields: HashSet::new(),
             sources: Vec::new(),
@@ -201,12 +248,14 @@ impl Session {
             pending_since: None,
             pending_first: None,
             view: None,
+            searching: None,
             earlier: HashSet::new(),
             loading_earlier: false,
             ready: false,
             shown: 0,
             overview_due: None,
             overview_sent: None,
+            overview_cost: Duration::ZERO,
         }
     }
 
@@ -218,16 +267,16 @@ impl Session {
 
     pub fn lines(&self) -> Lines<'_> {
         Lines {
-            lines: self.store.lines(),
+            store: &self.store,
             markers: &self.markers,
             levels: &self.levels,
             fields: &self.fields,
         }
     }
 
-    pub fn update_view(&mut self, changed: usize) -> Option<(usize, Vec<pulse_core::Row>)> {
+    pub fn update_view(&mut self, changed: usize) -> Option<usize> {
         let lines = Lines {
-            lines: self.store.lines(),
+            store: &self.store,
             markers: &self.markers,
             levels: &self.levels,
             fields: &self.fields,
@@ -235,21 +284,35 @@ impl Session {
         self.view.as_mut().map(|view| view.update(&lines, changed))
     }
 
-    pub fn prepend_view(&mut self, count: usize) -> Vec<pulse_core::Row> {
+    pub fn touched(&mut self, at: usize) {
+        if let Some(searching) = &mut self.searching {
+            searching.from = searching.from.min(at);
+        }
+    }
+
+    pub fn outdated(&mut self) {
+        if let Some(searching) = &mut self.searching {
+            searching.again = true;
+        }
+    }
+
+    pub fn prepend_view(&mut self, count: usize) -> usize {
+        self.outdated();
         let lines = Lines {
-            lines: self.store.lines(),
+            store: &self.store,
             markers: &self.markers,
             levels: &self.levels,
             fields: &self.fields,
         };
         self.view
             .as_mut()
-            .map_or_else(Vec::new, |view| view.prepend(&lines, count))
+            .map_or(0, |view| view.prepend(&lines, count))
     }
 
-    pub fn reset_view(&mut self) -> Option<(usize, Vec<pulse_core::Row>)> {
+    pub fn reset_view(&mut self) -> Option<usize> {
+        self.outdated();
         let lines = Lines {
-            lines: self.store.lines(),
+            store: &self.store,
             markers: &self.markers,
             levels: &self.levels,
             fields: &self.fields,
@@ -298,11 +361,12 @@ impl Session {
     }
 
     fn drop_source(&mut self, id: SourceId) {
+        self.outdated();
         if let Some(at) = self.sources.iter().position(|r| r.source.id == id) {
             let running = self.sources.remove(at);
             self.earlier.remove(&running.epoch);
         }
-        self.store.retain(|line| line.id.source != id);
+        self.store.retain(|line| line.source != id);
         self.pending.retain(|line| line.id.source != id);
         self.markers.retain(|after, _| after.source != id);
         self.overview_due.get_or_insert_with(Instant::now);
@@ -366,8 +430,12 @@ impl Session {
             return None;
         }
         let pending = std::mem::take(&mut self.pending);
-        let changed = self.store.add(pending, |_| {});
-        if changed.is_some() {
+        let changed = self.store.add(pending).unwrap_or_else(|problem| {
+            self.trouble = Some(problem);
+            None
+        });
+        if let Some(at) = changed {
+            self.touched(at);
             self.overview_due.get_or_insert_with(Instant::now);
         }
         changed
@@ -381,12 +449,24 @@ impl Session {
 
     pub fn rotated(&mut self, epoch: u64, through: u32, shift: u32, first: u32) {
         if let Some(running) = self.running(epoch) {
-            for name in running.files.range_mut(..=through).map(|(_, name)| name) {
+            let numbered = running
+                .files
+                .range_mut(..=through)
+                .map(|(_, name)| name)
+                .filter(|name| dated(name).is_none());
+            for name in numbered {
                 let number = first + age(name, first) + shift - 1;
                 let (base, _) = rotation(name);
                 *name = format!("{base}.{number}");
             }
         }
+    }
+
+    pub fn live(&self) -> impl Iterator<Item = SourceId> + '_ {
+        self.sources
+            .iter()
+            .filter(|running| running.live)
+            .map(|running| running.source.id)
     }
 
     pub fn set_format(&mut self, epoch: u64, name: Option<String>, misfits: usize) {
@@ -397,7 +477,7 @@ impl Session {
     }
 
     pub fn overview(&self) -> Overview {
-        let lines = self.store.lines();
+        let lines = self.store.entries();
         let span = lines
             .first()
             .zip(lines.last())
@@ -405,19 +485,33 @@ impl Session {
         let (start, end) = span.map_or((0, 0), |(start, end)| (start, end.saturating_add(1)));
         let width = (end.saturating_sub(start) / BINS).saturating_add(1);
         let count = (end.saturating_sub(start).max(1) as u64).div_ceil(width as u64) as usize;
-        let mut files: HashMap<FileId, Tally> = HashMap::new();
+        let errors: Vec<bool> = std::iter::once(false)
+            .chain(self.store.severities().iter().map(|severity| {
+                self.levels
+                    .resolve(severity)
+                    .is_some_and(|level| level.severity >= ERROR_SEVERITY)
+            }))
+            .collect();
+        let mut tallies: Vec<(FileId, Tally)> = Vec::new();
+        let mut last = 0;
         for line in lines {
-            let error = line
-                .severity
-                .as_ref()
-                .and_then(|severity| self.levels.resolve(severity))
-                .is_some_and(|level| level.severity >= ERROR_SEVERITY);
-            let tally = files.entry(line.id.file_id()).or_insert_with(|| Tally {
-                lines: 0,
-                start: line.id.at,
-                end: line.id.at,
-                bins: vec![Bin::default(); count],
-            });
+            let file = line.id.file_id();
+            if tallies.get(last).is_none_or(|(held, _)| *held != file) {
+                last = match tallies.iter().position(|(held, _)| *held == file) {
+                    Some(found) => found,
+                    None => {
+                        let tally = Tally {
+                            lines: 0,
+                            start: line.id.at,
+                            end: line.id.at,
+                            bins: vec![Bin::default(); count],
+                        };
+                        tallies.push((file, tally));
+                        tallies.len() - 1
+                    }
+                };
+            }
+            let tally = &mut tallies[last].1;
             tally.lines += 1;
             tally.end = line.id.at;
             if let Some(bin) = tally
@@ -425,9 +519,10 @@ impl Session {
                 .get_mut((line.id.at.saturating_sub(start) / width) as usize)
             {
                 bin.total += 1;
-                bin.errors += u32::from(error);
+                bin.errors += u32::from(errors[line.severity()]);
             }
         }
+        let files: HashMap<FileId, Tally> = tallies.into_iter().collect();
         let sources = self
             .sources
             .iter()
@@ -459,6 +554,7 @@ impl Session {
         Overview {
             span,
             has_earlier: self.sources.iter().any(|r| r.has_older),
+            bin: width,
             sources,
         }
     }

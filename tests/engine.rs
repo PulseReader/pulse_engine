@@ -1,179 +1,21 @@
+mod common;
+
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
 
+use common::{Front, filter, question, stage, text};
 use pulse_core::{
-    Answer, CUSTOM_PATTERN, Change, Filter, Line, LineId, Load, Location, ProjectId, Row, Sample,
-    Secret, SessionId, SignIn, SourceId, Status, UNMAPPED, Workspace,
+    Answer, CUSTOM_PATTERN, Change, Filter, LineId, Load, Location, ProjectId, Row, Sample, Secret,
+    SessionId, SignIn, SourceId, Status, UNMAPPED, Workspace,
 };
 use pulse_engine::{
-    Command, Engine, Parts, ReadOnly, Update, everything,
+    Command, ReadOnly, Update, everything,
     testing::{TestFiles, TestKeeper, TestServers, parts},
 };
-
-struct Front {
-    engine: Engine,
-    session: SessionId,
-    rows: Vec<Row>,
-    others: HashMap<SessionId, Vec<Row>>,
-    seen: Vec<Update>,
-    view: u64,
-}
-
-fn text(line: &Line) -> &str {
-    &line.message
-}
-
-impl Front {
-    fn start(parts: Parts) -> Self {
-        Self {
-            engine: Engine::start(parts),
-            session: SessionId(0),
-            rows: Vec::new(),
-            others: HashMap::new(),
-            seen: Vec::new(),
-            view: 0,
-        }
-    }
-
-    fn send(&self, command: Command) {
-        self.engine.commands.send_blocking(command).unwrap();
-    }
-
-    fn screen(&mut self, session: SessionId) -> &mut Vec<Row> {
-        if session == self.session {
-            &mut self.rows
-        } else {
-            self.others.entry(session).or_default()
-        }
-    }
-
-    fn focus(&mut self, session: SessionId) {
-        if session != self.session {
-            let held = self.others.remove(&session).unwrap_or_default();
-            let old = std::mem::replace(&mut self.rows, held);
-            self.others.insert(self.session, old);
-            self.session = session;
-        }
-    }
-
-    fn take(&mut self) -> Option<Update> {
-        let update = self.engine.updates.try_recv().ok()?;
-        match &update {
-            Update::Rows {
-                session,
-                from,
-                rows,
-                ..
-            } => {
-                let screen = self.screen(*session);
-                screen.truncate(*from);
-                screen.extend(rows.iter().cloned());
-            }
-            Update::Earlier { session, rows, .. } => {
-                self.screen(*session).splice(0..0, rows.iter().cloned());
-            }
-            _ => {}
-        }
-        Some(update)
-    }
-
-    fn wait(&mut self, what: &str, mut found: impl FnMut(&Update, &[Row]) -> bool) -> Update {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            match self.take() {
-                Some(update) => {
-                    if found(&update, &self.rows) {
-                        return update;
-                    }
-                    self.seen.push(update);
-                }
-                None => thread::sleep(Duration::from_millis(2)),
-            }
-        }
-        panic!(
-            "never saw {what}: {:#?}",
-            self.seen.iter().rev().take(5).collect::<Vec<_>>()
-        );
-    }
-
-    fn until_rows(&mut self, what: &str, done: impl Fn(&[Row]) -> bool) {
-        if done(&self.rows) {
-            return;
-        }
-        self.wait(what, |_, rows| done(rows));
-    }
-
-    fn open(&mut self, project: ProjectId, stream: bool) -> SessionId {
-        self.send(Command::Open {
-            request: 1,
-            project,
-            sources: None,
-            stream,
-        });
-        let mut session = None;
-        self.wait("ready", |update, _| {
-            if let Update::Opened { session: id, .. } = update {
-                session = Some(*id);
-            }
-            matches!(update, Update::Ready(id) if Some(*id) == session)
-        });
-        self.focus(session.unwrap());
-        self.session
-    }
-
-    fn show(&mut self, filter: Filter) {
-        self.view += 1;
-        let view = self.view;
-        self.send(Command::Show {
-            session: self.session,
-            view,
-            filter,
-        });
-        self.wait(
-            "rows",
-            |update, _| matches!(update, Update::Rows { view: v, from: 0, .. } if *v == view),
-        );
-    }
-
-    fn messages(&self) -> Vec<&str> {
-        self.rows
-            .iter()
-            .map(|row| match row {
-                Row::Line { line, .. } => text(line),
-                Row::Marker { text, .. } => text,
-            })
-            .collect()
-    }
-
-    fn add(&mut self, paths: &[&str]) {
-        self.send(Command::AddFiles {
-            project: UNMAPPED,
-            paths: paths.iter().map(Into::into).collect(),
-            load: Load::default(),
-        });
-        self.wait(
-            "the workspace",
-            |update, _| matches!(update, Update::Workspace(w) if w.sources.len() >= paths.len()),
-        );
-    }
-}
-
-fn stage(files: &TestFiles) -> (Front, TestKeeper) {
-    let keeper = TestKeeper::default();
-    let front = Front::start(parts(files, &TestServers::default(), &keeper));
-    (front, keeper)
-}
-
-fn filter(text: &str) -> Filter {
-    Filter {
-        text: text.into(),
-        ..everything()
-    }
-}
 
 #[test]
 fn sources_are_merged_by_time_searched_and_paged() {
@@ -445,14 +287,6 @@ fn server_stage(password: &str) -> (Front, TestServers) {
     (front, servers)
 }
 
-fn question(front: &mut Front) -> u64 {
-    let update = front.wait("a question", |u, _| matches!(u, Update::Question { .. }));
-    match update {
-        Update::Question { id, .. } => id,
-        _ => unreachable!(),
-    }
-}
-
 #[test]
 fn a_server_asks_then_reads_and_reconnects() {
     let (mut front, servers) = server_stage("open sesame");
@@ -550,7 +384,7 @@ fn stopping_while_loading_is_quick() {
     }
     files.append("/l/big.log", &text);
     let (mut front, _) = stage(&files);
-    front.add(&["/l/big.log"]);
+    front.add_loading(&["/l/big.log"], Load::Everything);
     front.send(Command::Open {
         request: 1,
         project: UNMAPPED,
@@ -917,4 +751,164 @@ fn one_cancel_is_enough_for_two_projects_on_one_server() {
         }
     }
     assert_eq!(ready, HashSet::from([first, second]));
+}
+
+#[test]
+fn a_long_stack_trace_does_not_hide_the_format() {
+    let files = TestFiles::default();
+    files.append(
+        "/l/app.log",
+        "1 ERROR boom\n  at a\n  at b\n\tat c\n\tat d\n2 INFO after\n",
+    );
+    let (mut front, _) = stage(&files);
+    front.add_loading(&["/l/app.log"], Load::Everything);
+    front.open(UNMAPPED, true);
+    front.show(everything());
+    let messages = front.messages();
+    assert_eq!(messages[0], "boom");
+    assert_eq!(messages.last(), Some(&"after"));
+    assert_eq!(messages.len(), 6);
+}
+
+#[test]
+fn servers_you_add_are_kept_until_you_forget_them() {
+    let added = TestServers::server("db", SignIn::Agent);
+    let configured = TestServers::server("web", SignIn::Agent);
+    let servers = TestServers {
+        trusted: true,
+        known: vec![configured.clone()],
+        ..TestServers::default()
+    };
+    let keeper = TestKeeper::default();
+    let files = TestFiles::default();
+    let mut front = Front::start(parts(&files, &servers, &keeper));
+    front.send(Command::Connect(configured.clone()));
+    front.send(Command::Connect(added.clone()));
+    front.wait(
+        "the saved server",
+        |update, _| matches!(update, Update::Workspace(w) if w.servers == [added.clone()]),
+    );
+    assert!(front.engine.stop(Duration::from_secs(5)));
+
+    let mut front = Front::start(parts(&files, &servers, &keeper));
+    front.send(Command::ListServers);
+    front.wait(
+        "both servers",
+        |update, _| matches!(update, Update::Servers(all) if *all == [configured.clone(), added.clone()]),
+    );
+    front.send(Command::Change(Change::ForgetServer("db".into())));
+    front.send(Command::ListServers);
+    front.wait(
+        "one server",
+        |update, _| matches!(update, Update::Servers(all) if *all == [configured.clone()]),
+    );
+}
+
+#[test]
+fn what_another_program_saves_is_picked_up() {
+    let files = TestFiles::default();
+    files.append("/l/a.log", "1000 INFO mine\n");
+    files.append("/l/b.log", "2000 INFO theirs\n");
+    let (mut front, keeper) = stage(&files);
+    front.add(&["/l/a.log"]);
+    front.open(UNMAPPED, true);
+    front.show(everything());
+    front.until_rows("my line", |rows| rows.len() == 1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while keeper.saves.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut outside = keeper.workspace.lock().unwrap().clone();
+    outside
+        .add_source(
+            UNMAPPED,
+            pulse_core::Location::ThisComputer,
+            "/l",
+            "b.log",
+            Load::Everything,
+        )
+        .unwrap();
+    *keeper.workspace.lock().unwrap() = outside;
+    keeper.outside.store(true, Ordering::Relaxed);
+
+    front.until_rows("their line", |rows| rows.len() == 2);
+    assert_eq!(front.messages(), ["mine", "theirs"]);
+}
+
+fn saved_until(keeper: &TestKeeper, what: &str, done: impl Fn(&Workspace) -> bool) -> Workspace {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let held = keeper.workspace.lock().unwrap().clone();
+        if done(&held) {
+            return held;
+        }
+        assert!(Instant::now() < deadline, "never saved {what}: {held:#?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn project_and_source_details_are_recorded() {
+    let files = TestFiles::default();
+    files.append("/l/a.log", "1000 INFO one\n");
+    let (mut front, keeper) = stage(&files);
+    front.send(Command::Change(Change::CreateProject("Launch".into())));
+    let made = saved_until(&keeper, "the project", |w| {
+        w.projects.iter().any(|p| p.name == "Launch")
+    });
+    let launch = made.projects[0].id;
+    assert!(made.projects[0].created.is_some());
+    assert_eq!(made.projects[0].opened, None);
+
+    front.send(Command::AddFiles {
+        project: launch,
+        paths: vec!["/l/a.log".into()],
+        load: Load::Everything,
+    });
+    let session = front.open(launch, true);
+    let reached = saved_until(&keeper, "the connection", |w| {
+        w.sources
+            .iter()
+            .any(|s| s.connected.is_some() && s.read_as.is_some())
+    });
+    assert!(reached.project(launch).unwrap().opened >= made.projects[0].created);
+    assert_eq!(reached.sources[0].read_as.as_deref(), Some("Test"));
+    assert_eq!(reached.sources[0].format, None);
+    let first = reached.last_connected(launch).unwrap();
+
+    thread::sleep(Duration::from_millis(20));
+    front.send(Command::Close(session));
+    let closed = saved_until(&keeper, "the closing time", |w| {
+        w.last_connected(launch) > Some(first)
+    });
+
+    front.send(Command::Change(Change::RemoveSource(closed.sources[0].id)));
+    saved_until(&keeper, "the removal", |w| w.sources.is_empty());
+    front.send(Command::Undo);
+    let back = saved_until(&keeper, "the undo", |w| w.sources.len() == 1);
+    assert_eq!(back.sources, closed.sources);
+    assert_eq!(back.projects, closed.projects);
+
+    front.send(Command::Change(Change::DuplicateProject(launch)));
+    let copied = saved_until(&keeper, "the copy", |w| w.sources.len() == 2);
+    let copy = &copied.projects[0];
+    assert!(copy.created.is_some() && copy.opened.is_none());
+    assert_eq!(copied.last_connected(copy.id), None);
+}
+
+#[test]
+fn stopping_records_when_followed_sources_were_last_connected() {
+    let files = TestFiles::default();
+    files.append("/l/a.log", "1000 INFO one\n");
+    let (mut front, keeper) = stage(&files);
+    front.add(&["/l/a.log"]);
+    front.open(UNMAPPED, true);
+    let reached = saved_until(&keeper, "the connection", |w| {
+        w.sources.iter().any(|s| s.connected.is_some())
+    });
+    let first = reached.sources[0].connected;
+    thread::sleep(Duration::from_millis(20));
+    assert!(front.engine.stop(Duration::from_secs(5)));
+    assert!(keeper.workspace.lock().unwrap().sources[0].connected > first);
 }

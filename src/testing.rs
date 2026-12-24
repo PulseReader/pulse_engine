@@ -1,8 +1,8 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -10,7 +10,7 @@ use std::{
 
 use pulse_core::{
     Answer, Ask, FieldRole, FileInfo, FileSet, Format, Keeper, Millis, Parsed, ParsedField, Place,
-    Problem, ProblemKind, Question, Reader, Secret, Server, Servers, SignIn, Workspace, rotation,
+    Problem, ProblemKind, Question, Reader, Secret, Server, Servers, SignIn, Workspace, base_name,
 };
 
 use crate::{Parts, connect::lock};
@@ -31,10 +31,21 @@ struct Disk {
     changes: Millis,
     down: bool,
     anonymous: bool,
+    read: u64,
+    streaming: bool,
+    broken: BTreeSet<String>,
 }
 
 #[derive(Clone, Default)]
 pub struct TestFiles(Arc<Mutex<Disk>>);
+
+fn broken(path: &str) -> Problem {
+    Problem::new(
+        ProblemKind::Unreadable,
+        format!("{path} can’t be unpacked."),
+        "Check that the file is whole.",
+    )
+}
 
 fn lost() -> Problem {
     Problem::new(
@@ -74,6 +85,14 @@ impl TestFiles {
         if let Some(file) = disk.files.get_mut(path) {
             file.bytes.extend_from_slice(text.as_bytes());
             file.modified = modified;
+        }
+    }
+
+    pub fn rename(&self, from: &str, to: &str) {
+        let mut disk = lock(&self.0);
+        disk.changes += 1;
+        if let Some(file) = disk.files.remove(from) {
+            disk.files.insert(to.into(), file);
         }
     }
 
@@ -122,6 +141,52 @@ impl TestFiles {
         }
     }
 
+    pub fn allow(&self, path: &str) {
+        if let Some(file) = lock(&self.0).files.get_mut(path) {
+            file.readable = true;
+        }
+    }
+
+    pub fn remove(&self, path: &str) {
+        lock(&self.0).files.remove(path);
+    }
+
+    pub fn bytes_read(&self) -> u64 {
+        lock(&self.0).read
+    }
+
+    pub fn pack(&self, path: &str) {
+        if let Some(file) = lock(&self.0).files.get_mut(path) {
+            file.shown_size = Some(file.bytes.len() as u64 / 10);
+        }
+    }
+
+    pub fn date(&self, path: &str, modified: Millis) {
+        if let Some(file) = lock(&self.0).files.get_mut(path) {
+            file.modified = modified;
+        }
+    }
+
+    pub fn damage(&self, path: &str) {
+        lock(&self.0).broken.insert(path.into());
+    }
+
+    pub fn unpack_only_as_it_reads(&self) {
+        lock(&self.0).streaming = true;
+    }
+
+    fn unpacked_size(&self, path: &str) -> Result<Option<u64>, Problem> {
+        let disk = lock(&self.0);
+        if disk.down {
+            return Err(lost());
+        }
+        if disk.broken.contains(path) {
+            return Err(broken(path));
+        }
+        let size = disk.files.get(path).map(|file| file.bytes.len() as u64);
+        Ok(size.filter(|_| !disk.streaming))
+    }
+
     pub fn set_down(&self, down: bool) {
         lock(&self.0).down = down;
     }
@@ -151,9 +216,12 @@ impl TestFiles {
     }
 
     fn read_at(&self, info: &FileInfo, from: u64, into: &mut [u8]) -> Result<usize, Problem> {
-        let disk = lock(&self.0);
+        let mut disk = lock(&self.0);
         if disk.down {
             return Err(lost());
+        }
+        if disk.broken.contains(&info.path) {
+            return Err(broken(&info.path));
         }
         let file = match info.identity {
             Some(identity) => disk.files.values().find(|file| file.identity == identity),
@@ -170,6 +238,7 @@ impl TestFiles {
         let from = (from as usize).min(file.bytes.len());
         let count = into.len().min(file.bytes.len() - from);
         into[..count].copy_from_slice(&file.bytes[from..from + count]);
+        disk.read += count as u64;
         Ok(count)
     }
 }
@@ -183,7 +252,7 @@ struct TestReader {
 impl Reader for TestReader {
     fn files(&mut self) -> Result<Vec<FileInfo>, Problem> {
         let mut files = self.files.folder(&self.folder)?;
-        files.retain(|file| rotation(&file.name).0 == self.name);
+        files.retain(|file| base_name(&file.name) == self.name);
         Ok(files)
     }
 
@@ -193,6 +262,10 @@ impl Reader for TestReader {
 
     fn wait(&mut self, longest: Duration) {
         thread::sleep(longest.min(Duration::from_millis(5)));
+    }
+
+    fn unpacked_size(&mut self, file: &FileInfo) -> Result<Option<u64>, Problem> {
+        self.files.unpacked_size(&file.path)
     }
 }
 
@@ -307,6 +380,8 @@ impl Format for TestFormat {
 pub struct TestKeeper {
     pub workspace: Arc<Mutex<Workspace>>,
     pub saves: Arc<AtomicUsize>,
+    pub full: Arc<AtomicBool>,
+    pub outside: Arc<AtomicBool>,
 }
 
 impl Keeper for TestKeeper {
@@ -315,9 +390,21 @@ impl Keeper for TestKeeper {
     }
 
     fn save(&mut self, workspace: &Workspace) -> Result<(), Problem> {
+        if self.full.load(Ordering::Relaxed) {
+            return Err(Problem::new(
+                ProblemKind::DiskFull,
+                "The disk is full.",
+                "Free some space.",
+            ));
+        }
         *lock(&self.workspace) = workspace.clone();
         self.saves.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn reload(&mut self) -> Result<Option<Workspace>, Problem> {
+        let changed = self.outside.swap(false, Ordering::Relaxed);
+        Ok(changed.then(|| lock(&self.workspace).clone()))
     }
 }
 
@@ -327,5 +414,7 @@ pub fn parts(files: &TestFiles, servers: &TestServers, keeper: &TestKeeper) -> P
         servers: Arc::new(servers.clone()),
         formats: vec![Arc::new(TestFormat)],
         keeper: Box::new(keeper.clone()),
+        diagnostics: None,
+        window: usize::MAX,
     }
 }

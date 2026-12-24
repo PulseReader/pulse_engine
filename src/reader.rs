@@ -12,7 +12,7 @@ use std::{
 use pulse_core::{
     Assembler, CUSTOM_PATTERN, FieldRole, FileId, FileInfo, FileSet, Format, Line, LineId, Load,
     Millis, PatternFormat, Place, Problem, ProblemKind, Reader, Source, Splitter, Status, age,
-    first_number, group_files, rotation,
+    dated, first_number, group_files, live_file, rotation, unpacked_name,
 };
 
 use crate::{
@@ -28,6 +28,7 @@ const EARLIER: usize = 10_000;
 const IN_FLIGHT: usize = 16;
 const QUIET: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_millis(200);
+const GONE: Duration = Duration::from_secs(2);
 const LONGEST_RETRY: u64 = 60;
 
 #[derive(Default)]
@@ -42,6 +43,14 @@ pub(crate) struct Control {
 impl Control {
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn check(&self) -> Result<(), Problem> {
+        if self.cancelled() {
+            Err(cancelled())
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -105,22 +114,38 @@ struct State {
     older: Vec<Older>,
     rotations: u32,
     batch: Vec<Arc<Line>>,
+    missing: Option<Instant>,
+    told_missing: bool,
+}
+
+fn longer(delay: u64) -> u64 {
+    (delay * 2).min(LONGEST_RETRY)
 }
 
 fn cancelled() -> Problem {
     Problem::new(ProblemKind::Internal, "Stopped.", "")
 }
 
-fn now() -> Millis {
+pub(crate) fn now() -> Millis {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as Millis)
 }
 
 fn compressed(name: &str) -> bool {
-    [".gz", ".bz2", ".xz", ".zst"]
+    [".gz", ".bz2", ".xz", ".zst", ".lz4"]
         .iter()
         .any(|extension| name.ends_with(extension))
+}
+
+fn jumpable(reader: &mut dyn Reader, file: &FileInfo) -> Result<Option<FileInfo>, Problem> {
+    if !compressed(&file.name) {
+        return Ok(Some(file.clone()));
+    }
+    Ok(reader.unpacked_size(file)?.map(|size| FileInfo {
+        size,
+        ..file.clone()
+    }))
 }
 
 fn fill(
@@ -151,6 +176,7 @@ fn start_of_last_lines(
     file: &FileInfo,
     end: u64,
     wanted: usize,
+    control: &Control,
 ) -> Result<(u64, usize), Problem> {
     if wanted == 0 || end == 0 {
         return Ok((end, 0));
@@ -158,6 +184,7 @@ fn start_of_last_lines(
     let mut buffer = vec![0; BLOCK];
     let (mut at, mut found) = (end, 0);
     while at > 0 {
+        control.check()?;
         let from = at.saturating_sub(BLOCK as u64);
         let read = fill(reader, file, from, &mut buffer[..(at - from) as usize])?;
         for ix in (0..read).rev() {
@@ -180,6 +207,7 @@ fn first_since(
     format: &dyn Format,
     from: u64,
     cutoff: Millis,
+    control: &Control,
 ) -> Result<u64, Problem> {
     let mut buffer = vec![0; BLOCK];
     let mut splitter = Splitter::at(from);
@@ -197,6 +225,7 @@ fn first_since(
     };
     let mut first = None;
     loop {
+        control.check()?;
         let read = reader.read(file, splitter.position(), &mut buffer)?;
         if read == 0 {
             break;
@@ -215,6 +244,7 @@ fn start_of_time(
     file: &FileInfo,
     format: Option<&dyn Format>,
     cutoff: Millis,
+    control: &Control,
 ) -> Result<u64, Problem> {
     let Some(format) = format else {
         return Ok(0);
@@ -222,6 +252,7 @@ fn start_of_time(
     let mut buffer = vec![0; BLOCK];
     let mut at = file.size;
     while at > 0 {
+        control.check()?;
         at = at.saturating_sub(BLOCK as u64);
         let read = fill(reader, file, at, &mut buffer)?;
         let skip = if at == 0 {
@@ -237,7 +268,7 @@ fn start_of_time(
             let text = String::from_utf8_lossy(line);
             if let Some(time) = format.parse(text.trim_end(), file).and_then(|p| p.at) {
                 if time < cutoff {
-                    return first_since(reader, file, format, offset, cutoff);
+                    return first_since(reader, file, format, offset, cutoff, control);
                 }
                 break;
             }
@@ -279,7 +310,7 @@ impl Job {
                 at: now() + delay as Millis * 1_000,
             });
             self.pause(Duration::from_secs(delay));
-            delay = (delay * 2).min(LONGEST_RETRY);
+            delay = longer(delay);
         }
     }
 
@@ -413,15 +444,25 @@ impl Job {
                 return Ok(Some(chosen.clone()));
             }
         }
-        let Some(file) = set.files.iter().rev().find(|file| file.size > 0) else {
+        let mut buffer = vec![0; BLOCK];
+        let mut sampled = None;
+        for file in set.files.iter().rev().filter(|file| file.size > 0) {
+            match fill(reader, file, 0, &mut buffer) {
+                Ok(read) => {
+                    sampled = Some((file, read));
+                    break;
+                }
+                Err(problem) if problem.kind.can_retry() => return Err(problem),
+                Err(_) => {}
+            }
+        }
+        let Some((file, read)) = sampled else {
             return Ok(None);
         };
-        let mut buffer = vec![0; BLOCK];
-        let read = fill(reader, file, 0, &mut buffer)?;
         let text = String::from_utf8_lossy(&buffer[..read]);
         let sample: Vec<_> = text
             .lines()
-            .filter(|line| !line.trim().is_empty())
+            .filter(|line| !line.trim().is_empty() && !line.starts_with([' ', '\t']))
             .take(SAMPLE)
             .collect();
         Ok(self
@@ -484,16 +525,35 @@ impl Job {
                 continue;
             }
             let mut start = 0;
-            if compressed(&file.name) {
-                if cutoff.is_none() && wanted != usize::MAX {
-                    wanted = 0;
+            if cutoff.is_some() || wanted != usize::MAX {
+                match jumpable(reader, file) {
+                    Ok(Some(whole)) => {
+                        if let Some(cutoff) = cutoff {
+                            let format = format.as_deref();
+                            start = start_of_time(reader, &whole, format, cutoff, &self.control)?;
+                        } else {
+                            let (at, found) = start_of_last_lines(
+                                reader,
+                                &whole,
+                                whole.size,
+                                wanted,
+                                &self.control,
+                            )?;
+                            start = at;
+                            wanted = wanted.saturating_sub(found);
+                        }
+                    }
+                    Ok(None) => {
+                        if cutoff.is_none() {
+                            wanted = 0;
+                        }
+                    }
+                    Err(problem) if newest || problem.kind.can_retry() => return Err(problem),
+                    Err(problem) => {
+                        self.send(FromReader::Problem(problem));
+                        continue;
+                    }
                 }
-            } else if let Some(cutoff) = cutoff {
-                start = start_of_time(reader, file, format.as_deref(), cutoff)?;
-            } else if wanted != usize::MAX {
-                let (at, found) = start_of_last_lines(reader, file, file.size, wanted)?;
-                start = at;
-                wanted = wanted.saturating_sub(found);
             }
             if start > 0 {
                 older.push(Older {
@@ -524,6 +584,8 @@ impl Job {
             older,
             rotations: 0,
             batch: Vec::new(),
+            missing: None,
+            told_missing: false,
         };
         for (number, file, start, newest) in plan.into_iter().rev() {
             if newest {
@@ -685,13 +747,26 @@ impl Job {
     }
 
     fn poll(&self, reader: &mut dyn Reader, state: &mut State) -> Result<(), Problem> {
-        let files = reader.files()?;
-        let Some(set) = self.listing(files) else {
+        let set = self.listing(reader.files()?);
+        let found = set.as_ref().and_then(|set| {
+            let newest = live_file(&set.files, &self.source.name)?;
+            Some((set, newest))
+        });
+        let Some((set, newest)) = found else {
+            let current = &state.current.info;
+            let archived = current.name != self.source.name
+                && set
+                    .as_ref()
+                    .is_some_and(|set| set.files.iter().any(|f| f.path == current.path));
+            if archived {
+                state.missing = None;
+                return Ok(());
+            }
+            self.missing(state);
             return Ok(());
         };
-        let Some(newest) = set.files.iter().find(|f| f.name == self.source.name) else {
-            return Ok(());
-        };
+        state.missing = None;
+        state.told_missing = false;
         if *newest == state.current.info && state.current.splitter.position() >= newest.size {
             return Ok(());
         }
@@ -699,13 +774,16 @@ impl Job {
             && state.current.last.is_none()
             && state.current.tail.is_none()
             && newest.size > 0;
-        if undecided && let Some(format) = self.pick_format(reader, &set)? {
+        if undecided && let Some(format) = self.pick_format(reader, set)? {
             state.assembler = self.assembler(Some(format));
         }
-        let replaced = match (state.current.info.identity, newest.identity) {
-            (Some(old), Some(new)) => old != new,
-            _ => false,
-        };
+        let another = newest.path != state.current.info.path
+            && set.files.iter().any(|f| f.path == state.current.info.path);
+        let replaced = another
+            || match (state.current.info.identity, newest.identity) {
+                (Some(old), Some(new)) => old != new,
+                _ => false,
+            };
         let same_start = replaced || head(reader, newest)?.starts_with(&state.current.head);
         let shrunk = newest.size < state.current.splitter.position();
         if !replaced && same_start && !shrunk {
@@ -720,10 +798,22 @@ impl Job {
         let Some(set) = self.listing(reader.files()?) else {
             return Ok(());
         };
-        let Some(newest) = set.files.iter().find(|f| f.name == self.source.name) else {
+        let Some(newest) = live_file(&set.files, &self.source.name) else {
             return Ok(());
         };
         self.rotate(reader, state, &set, newest.clone())
+    }
+
+    fn missing(&self, state: &mut State) {
+        let since = *state.missing.get_or_insert_with(Instant::now);
+        if !state.told_missing && since.elapsed() >= GONE {
+            state.told_missing = true;
+            self.send(FromReader::Problem(Problem::new(
+                ProblemKind::NotFound,
+                format!("{} is no longer there.", self.source.name),
+                "Lines already loaded are kept. New ones appear if it comes back.",
+            )));
+        }
     }
 
     fn rotate(
@@ -733,27 +823,42 @@ impl Job {
         set: &FileSet,
         newest: FileInfo,
     ) -> Result<(), Problem> {
-        let others = || set.files.iter().filter(|f| f.name != self.source.name);
+        let others = || set.files.iter().filter(|f| f.path != newest.path);
         let identity = state.current.info.identity;
         let mut moved = others()
             .find(|f| identity.is_some() && f.identity == identity)
             .cloned();
         if moved.is_none() && !state.current.head.is_empty() {
             for file in others().rev() {
-                if (compressed(&file.name) || file.size >= state.current.splitter.position())
-                    && head(reader, file)?.starts_with(&state.current.head)
-                {
-                    moved = Some(file.clone());
-                    break;
+                if !compressed(&file.name) && file.size < state.current.splitter.position() {
+                    continue;
+                }
+                match head(reader, file) {
+                    Ok(start) if start.starts_with(&state.current.head) => {
+                        moved = Some(file.clone());
+                        break;
+                    }
+                    Err(problem) if problem.kind.can_retry() => return Err(problem),
+                    _ => {}
                 }
             }
         }
-        let note = match &moved {
-            Some(file) => format!("{} became {}", self.source.name, file.name),
-            None => format!("{} was truncated", self.source.name),
+        let was = state.current.info.name.clone();
+        let renamed = moved.as_ref().filter(|file| file.name != was);
+        let note = match (&moved, renamed) {
+            (_, Some(file)) => format!("{was} became {}", file.name),
+            (Some(_), None) => format!("{} started", newest.name),
+            (None, None) => format!("{was} was truncated"),
         };
         let first = first_number(set.files.iter().map(|file| file.name.as_str()));
-        let shift = moved.as_ref().map_or(0, |file| age(&file.name, first));
+        let shift = renamed.map_or(0, |file| age(&file.name, first));
+        let at = moved.as_ref().and_then(|file| dated(&file.name));
+        if let Some(file) = renamed.filter(|_| at.is_some()) {
+            self.send(FromReader::File {
+                number: state.current.number,
+                name: file.name.clone(),
+            });
+        }
         if let Some(file) = &moved {
             state.current.info = file.clone();
             self.read_current(reader, state)?;
@@ -762,10 +867,26 @@ impl Job {
         if let Some(last) = state.current.last {
             self.send(FromReader::Marker(last, note.into()));
         }
-        let mut missed: Vec<_> = others()
-            .filter(|f| (1..shift).contains(&age(&f.name, first)))
-            .collect();
-        missed.sort_by_key(|f| std::cmp::Reverse(age(&f.name, first)));
+        let missed: Vec<_> = match &at {
+            Some(at) => {
+                let mut later: Vec<_> = others()
+                    .filter_map(|f| Some((dated(&f.name)?.order, f)))
+                    .filter(|(order, _)| *order > at.order)
+                    .collect();
+                later.sort_by_key(|(order, f)| {
+                    (order.clone(), unpacked_name(&f.name) != f.name.as_str())
+                });
+                later.dedup_by(|a, b| a.0 == b.0);
+                later.into_iter().map(|(_, f)| f).collect()
+            }
+            None => {
+                let mut older: Vec<_> = others()
+                    .filter(|f| (1..shift).contains(&age(&f.name, first)))
+                    .collect();
+                older.sort_by_key(|f| std::cmp::Reverse(age(&f.name, first)));
+                older
+            }
+        };
         let through = state.current.number;
         let mut number = state.current.number;
         for file in missed {
@@ -775,7 +896,13 @@ impl Job {
                 name: file.name.clone(),
             });
             let mut splitter = Splitter::at(0);
-            self.read_range(reader, state, file, number, &mut splitter, None)?;
+            match self.read_range(reader, state, file, number, &mut splitter, None) {
+                Ok(_) => {}
+                Err(problem) if problem.kind.can_retry() || self.control.cancelled() => {
+                    return Err(problem);
+                }
+                Err(problem) => self.send(FromReader::Problem(problem)),
+            }
         }
         number += 1;
         self.send(FromReader::File {
@@ -810,11 +937,12 @@ impl Job {
             .identity
             .and_then(|identity| files.iter().find(|f| f.identity == Some(identity)));
         let (base, number) = rotation(&older.info.name);
+        let base = unpacked_name(base);
         by_identity
             .or_else(|| {
                 files.iter().find(|f| {
                     let (other, found) = rotation(&f.name);
-                    other == base && found == number.map(|number| number + rotations)
+                    unpacked_name(other) == base && found == number.map(|number| number + rotations)
                 })
             })
             .cloned()
@@ -834,14 +962,27 @@ impl Job {
             let Some(file) = self.find_older(&files, &older, state.rotations) else {
                 continue;
             };
-            let end = older.end.unwrap_or(file.size);
-            let (start, found) = if compressed(&file.name) {
-                (0, wanted)
-            } else {
-                start_of_last_lines(reader, &file, end, wanted)?
+            let found = jumpable(reader, &file).and_then(|whole| match whole {
+                Some(whole) => {
+                    let end = older.end.unwrap_or(whole.size);
+                    let (start, found) =
+                        start_of_last_lines(reader, &whole, end, wanted, &self.control)?;
+                    Ok((start, found, Some(end)))
+                }
+                None => Ok((0, wanted, older.end)),
+            });
+            let (start, found, end) = match found {
+                Ok(found) => found,
+                Err(problem) if problem.kind.can_retry() || self.control.cancelled() => {
+                    state.older.push(older);
+                    return Err(problem);
+                }
+                Err(problem) => {
+                    self.send(FromReader::Problem(problem));
+                    continue;
+                }
             };
             wanted = wanted.saturating_sub(found);
-            let end = (!compressed(&file.name)).then_some(end);
             let mut splitter = Splitter::at(start);
             let number = older.number;
             let read = self.read_range(reader, state, &file, number, &mut splitter, end);
@@ -860,5 +1001,18 @@ impl Job {
             more: !state.older.is_empty(),
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retries_double_up_to_a_minute() {
+        let delays: Vec<u64> = std::iter::successors(Some(1), |d| Some(longer(*d)))
+            .take(8)
+            .collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
     }
 }

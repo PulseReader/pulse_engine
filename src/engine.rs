@@ -3,7 +3,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -12,16 +12,17 @@ use std::{
 };
 
 use pulse_core::{
-    Answer, CUSTOM_PATTERN, Change, Counts, FileInfo, FileSet, Filter, Format, Keeper, Line,
-    LineId, Load, Location, PatternFormat, Problem, ProblemKind, Project, ProjectId, Question, Row,
-    Sample, Selection, SessionId, Source, SourceId, Status, Workspace, group_files, rotation,
+    Answer, CUSTOM_PATTERN, Change, FileInfo, FileSet, Filter, Format, Keeper, LineId, Load,
+    Location, PatternFormat, Problem, ProblemKind, Project, ProjectId, Question, Sample, SessionId,
+    Source, SourceId, Status, Workspace, base_name, group_files,
 };
 
 use crate::{
-    Command, Parts, Update,
+    Command, Diagnostics, Goto, Parts, Update,
     connect::{Connections, lock},
-    reader::FromReader,
-    session::{Session, Spawner},
+    reader::{FromReader, now},
+    search::{self, Search, Shows, Snapshot, Wanted},
+    session::{Searching, Session, Spawner, Window},
     view::{Lines, View},
 };
 
@@ -30,7 +31,9 @@ const APPLY: Duration = Duration::from_millis(50);
 const APPLY_LATE: Duration = Duration::from_secs(1);
 const LATE: usize = 2_000;
 const OVERVIEW: Duration = Duration::from_millis(250);
+const OVERVIEW_SHARE: u32 = 10;
 const SAVE: Duration = Duration::from_millis(300);
+const RELOAD: Duration = Duration::from_secs(1);
 
 pub(crate) enum Event {
     Command(Command),
@@ -49,9 +52,12 @@ pub(crate) enum Event {
         server: Option<String>,
         update: Update,
     },
+    Searched {
+        session: SessionId,
+        ticket: u64,
+        view: Box<View>,
+    },
 }
-
-type Shows = Arc<Mutex<HashMap<SessionId, u64>>>;
 
 pub struct Engine {
     pub commands: async_channel::Sender<Command>,
@@ -86,36 +92,15 @@ impl Engine {
             let _ = events.send(Event::Closed);
         });
 
+        let (searches, jobs) = mpsc::channel();
+        let searcher = (shows.clone(), events.clone(), alive.clone());
         thread::spawn(move || {
-            let connections = Arc::new(Connections::new(
-                parts.this_computer,
-                parts.servers,
-                events.clone(),
-            ));
-            let in_flight = Arc::new(AtomicUsize::new(0));
-            let mut core = Core {
-                spawner: Spawner {
-                    formats: parts.formats,
-                    connections,
-                    events,
-                    alive: alive.clone(),
-                    in_flight,
-                    next_epoch: 0,
-                },
-                keeper: parts.keeper,
-                workspace: Workspace::default(),
-                saving: true,
-                unsaved: None,
-                past: None,
-                sessions: BTreeMap::new(),
-                opened: 0,
-                questions: HashMap::new(),
-                asked: 0,
-                busy: HashMap::new(),
-                updates: outgoing,
-                shows,
-                gone: false,
-            };
+            let (shows, events, _alive) = searcher;
+            search::run(jobs, shows, events);
+        });
+
+        thread::spawn(move || {
+            let mut core = Core::new(parts, events, alive.clone(), searches, outgoing, shows);
             core.run(inbox);
             incoming.close();
             drop(alive);
@@ -146,11 +131,17 @@ impl Engine {
 type Past = (Vec<Project>, Vec<Source>);
 
 struct Core {
+    window: usize,
     spawner: Spawner,
     keeper: Box<dyn Keeper>,
     workspace: Workspace,
     saving: bool,
     unsaved: Option<Instant>,
+    behind: bool,
+    checked: Instant,
+    reload_failed: bool,
+    diagnostics: Option<Diagnostics>,
+    searches: mpsc::Sender<Search>,
     past: Option<Past>,
     sessions: BTreeMap<SessionId, Session>,
     opened: u64,
@@ -163,7 +154,52 @@ struct Core {
 }
 
 impl Core {
+    fn new(
+        parts: Parts,
+        events: mpsc::Sender<Event>,
+        alive: mpsc::Sender<()>,
+        searches: mpsc::Sender<Search>,
+        updates: async_channel::Sender<Update>,
+        shows: Shows,
+    ) -> Self {
+        let connections = Arc::new(Connections::new(
+            parts.this_computer,
+            parts.servers,
+            events.clone(),
+        ));
+        Self {
+            spawner: Spawner {
+                formats: parts.formats,
+                connections,
+                events,
+                alive,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+                next_epoch: 0,
+            },
+            keeper: parts.keeper,
+            workspace: Workspace::default(),
+            saving: true,
+            unsaved: None,
+            behind: false,
+            checked: Instant::now(),
+            reload_failed: false,
+            diagnostics: parts.diagnostics,
+            window: parts.window.max(2),
+            searches,
+            past: None,
+            sessions: BTreeMap::new(),
+            opened: 0,
+            questions: HashMap::new(),
+            asked: 0,
+            busy: HashMap::new(),
+            updates,
+            shows,
+            gone: false,
+        }
+    }
+
     fn run(&mut self, inbox: mpsc::Receiver<Event>) {
+        self.note("engine started");
         match self.keeper.load() {
             Ok(workspace) => self.workspace = workspace,
             Err(problem) => {
@@ -171,6 +207,9 @@ impl Core {
                 self.problem(problem);
             }
         }
+        self.spawner
+            .connections
+            .replace(&[], &self.workspace.servers);
         self.workspace.settle();
         self.send_workspace();
         let mut queued = VecDeque::new();
@@ -188,30 +227,49 @@ impl Core {
                 }
                 queued.extend(inbox.try_iter().take(256));
             }
-            match queued.pop_front() {
-                Some(Event::Closed) => break,
-                Some(event) => self.handle(event),
-                None => {}
+            let event = queued.pop_front();
+            if matches!(event, Some(Event::Closed)) {
+                break;
             }
-            self.tick();
+            let done = catch_unwind(AssertUnwindSafe(|| {
+                if let Some(event) = event {
+                    self.handle(event);
+                }
+                self.tick();
+            }));
+            if done.is_err() {
+                self.problem(Problem::new(
+                    ProblemKind::Internal,
+                    "Something went wrong while doing that.",
+                    "Try again.",
+                ));
+            }
+        }
+        let live: Vec<SourceId> = self.sessions.values().flat_map(Session::live).collect();
+        if self.connected(&live) || self.behind {
+            self.unsaved = Some(Instant::now());
         }
         self.save();
+        lock(&self.shows).clear();
         self.sessions.clear();
         self.questions.clear();
+        self.note("engine stopped");
+    }
+
+    fn note(&self, entry: &str) {
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.write(entry);
+        }
     }
 
     fn handle(&mut self, event: Event) {
         match event {
-            Event::Command(command) => {
-                let done = catch_unwind(AssertUnwindSafe(|| self.command(command)));
-                if done.is_err() {
-                    self.problem(Problem::new(
-                        ProblemKind::Internal,
-                        "Something went wrong while doing that.",
-                        "Try again.",
-                    ));
-                }
-            }
+            Event::Command(command) => self.command(command),
+            Event::Searched {
+                session,
+                ticket,
+                view,
+            } => self.searched(session, ticket, *view),
             Event::Reader { epoch, message } => self.reader_message(epoch, message),
             Event::Question {
                 server,
@@ -237,9 +295,84 @@ impl Core {
                         self.busy.remove(&server);
                     }
                 }
+                if let Update::Connected(name) = &update {
+                    self.keep_server(name);
+                }
                 self.send(update);
             }
             Event::Closed => {}
+        }
+    }
+
+    fn keep_server(&mut self, name: &str) {
+        let Some(server) = self.spawner.connections.added(name) else {
+            return;
+        };
+        let servers = &mut self.workspace.servers;
+        let held = servers.iter().position(|held| held.name == name);
+        if self.spawner.connections.configured(&server) {
+            let Some(at) = held else { return };
+            servers.remove(at);
+        } else {
+            match held {
+                Some(at) if servers[at] == server => return,
+                Some(at) => servers[at] = server,
+                None => servers.push(server),
+            }
+        }
+        self.changed();
+    }
+
+    fn connected(&mut self, sources: &[SourceId]) -> bool {
+        let at = Some(now());
+        let mut any = false;
+        for source in &mut self.workspace.sources {
+            if sources.contains(&source.id) {
+                source.connected = at;
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn read_as(&mut self, id: SourceId, format: String) {
+        let held = self.workspace.sources.iter_mut().find(|s| s.id == id);
+        if let Some(source) = held
+            && source.read_as.as_ref() != Some(&format)
+        {
+            source.read_as = Some(format);
+            self.changed();
+        }
+    }
+
+    fn reload(&mut self) {
+        if !self.saving || self.behind || self.unsaved.is_some() || self.checked.elapsed() < RELOAD
+        {
+            return;
+        }
+        self.checked = Instant::now();
+        match self.keeper.reload() {
+            Ok(changed) => {
+                self.reload_failed = false;
+                let Some(mut workspace) = changed else { return };
+                workspace.settle();
+                self.spawner
+                    .connections
+                    .replace(&self.workspace.servers, &workspace.servers);
+                let mut edited = workspace.clone();
+                edited.keep_activity(&self.workspace);
+                if edited != self.workspace {
+                    self.past = None;
+                }
+                self.workspace = workspace;
+                self.send_workspace();
+                self.follow_workspace(None);
+            }
+            Err(problem) => {
+                if !std::mem::replace(&mut self.reload_failed, true) {
+                    self.problem(problem);
+                }
+            }
         }
     }
 
@@ -268,6 +401,9 @@ impl Core {
     }
 
     fn send(&mut self, update: Update) {
+        if let Some(diagnostics) = &self.diagnostics {
+            diagnostics.note(&update);
+        }
         if !self.gone && self.updates.send_blocking(update).is_err() {
             self.gone = true;
         }
@@ -298,6 +434,7 @@ impl Core {
         if self.unsaved.is_some_and(|at| at <= now) {
             self.save();
         }
+        self.reload();
         for id in self.ids() {
             if self.due(id, apply_at, now) {
                 self.apply(id);
@@ -320,10 +457,12 @@ impl Core {
     }
 
     fn save(&mut self) {
-        if self.unsaved.take().is_some()
-            && self.saving
-            && let Err(problem) = self.keeper.save(&self.workspace)
-        {
+        if self.unsaved.take().is_none() || !self.saving {
+            return;
+        }
+        let saved = self.keeper.save(&self.workspace);
+        self.behind = saved.is_err();
+        if let Err(problem) = saved {
             self.problem(problem);
         }
     }
@@ -333,30 +472,186 @@ impl Core {
         self.send_workspace();
     }
 
-    fn send_rows(&mut self, id: SessionId, rows: Option<(usize, Vec<Row>)>) {
+    fn send_rows(&mut self, id: SessionId, changed: Option<usize>) {
+        let Some(changed) = changed else {
+            return;
+        };
+        let room = self.window;
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some(view) = &session.view else {
+            return;
+        };
+        let held = session.window;
+        let total = view.len();
+        let lost = changed < held.start;
+        let start = if held.latest {
+            let least = total.saturating_sub(room);
+            if changed <= held.start {
+                least
+            } else {
+                held.start.max(least)
+            }
+        } else {
+            let start = match held.first.filter(|_| lost) {
+                Some(first) => view.row_of(session.store.before(first)),
+                None => held.start,
+            };
+            start.min(total.saturating_sub(1))
+        };
+        let end = total.min(start.saturating_add(room));
+        let shown = held.end - held.start;
+        let (trimmed, from) = if lost || start < held.start {
+            (shown, start)
+        } else {
+            let trimmed = (start - held.start).min(shown);
+            (trimmed, changed.min(held.end).max(start))
+        };
+        self.publish(id, start, end, |view, lines| Update::Rows {
+            session: id,
+            view: view.number,
+            trimmed,
+            from: from - start,
+            rows: view.rows(lines, from..end),
+            before: view.lines_before(start),
+            total: view.lines(),
+            counts: view.counts(lines.levels),
+        });
+    }
+
+    fn publish(
+        &mut self,
+        id: SessionId,
+        start: usize,
+        end: usize,
+        update: impl FnOnce(&View, &Lines) -> Update,
+    ) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some(view) = &session.view else {
+            return;
+        };
+        session.window = Window {
+            start,
+            end,
+            latest: end == view.len(),
+            first: view.line_at(start).map(|at| session.store.id(at)),
+        };
+        let update = update(view, &session.lines());
+        self.send(update);
+    }
+
+    fn scroll(&mut self, id: SessionId, number: u64, to: Goto) {
+        let room = self.window;
+        let step = (room / 2).max(1);
         let Some(session) = self.sessions.get(&id) else {
             return;
         };
-        let (Some(view), Some((from, rows))) = (&session.view, rows) else {
+        let Some(view) = session.view.as_ref().filter(|view| view.number == number) else {
             return;
         };
-        let update = Update::Rows {
-            session: id,
-            view: view.number,
-            from,
-            rows,
-            counts: view.counts(&session.levels),
+        let held = session.window;
+        let total = view.len();
+        let shown = held.end - held.start;
+        match to {
+            Goto::Older => {
+                if held.start == 0 {
+                    return;
+                }
+                let start = held.start.saturating_sub(step);
+                let end = held.end.min(start.saturating_add(room));
+                self.publish(id, start, end, |view, lines| Update::Earlier {
+                    session: id,
+                    view: number,
+                    trimmed: held.end - end,
+                    rows: view.rows(lines, start..held.start),
+                    before: view.lines_before(start),
+                    total: view.lines(),
+                    counts: view.counts(lines.levels),
+                });
+            }
+            Goto::Newer => {
+                if held.end >= total {
+                    return;
+                }
+                let end = total.min(held.end.saturating_add(step));
+                let start = held.start.max(end.saturating_sub(room));
+                self.publish(id, start, end, |view, lines| Update::Rows {
+                    session: id,
+                    view: number,
+                    trimmed: (start - held.start).min(shown),
+                    from: held.end.max(start) - start,
+                    rows: view.rows(lines, held.end.max(start)..end),
+                    before: view.lines_before(start),
+                    total: view.lines(),
+                    counts: view.counts(lines.levels),
+                });
+            }
+            Goto::Latest | Goto::Line(_) => {
+                let start = match to {
+                    Goto::Line(line) => {
+                        let row = view.row_of(session.store.before(line));
+                        if (held.start..held.end).contains(&row) {
+                            return;
+                        }
+                        row.saturating_sub(room / 2).min(total.saturating_sub(room))
+                    }
+                    _ => total.saturating_sub(room),
+                };
+                let end = total.min(start.saturating_add(room));
+                self.publish(id, start, end, |view, lines| Update::Rows {
+                    session: id,
+                    view: number,
+                    trimmed: shown,
+                    from: 0,
+                    rows: view.rows(lines, start..end),
+                    before: view.lines_before(start),
+                    total: view.lines(),
+                    counts: view.counts(lines.levels),
+                });
+            }
+        }
+    }
+
+    fn find_hit(&mut self, id: SessionId, number: u64, from: Option<LineId>, forward: bool) {
+        let Some(session) = self.sessions.get(&id) else {
+            return;
         };
-        self.send(update);
+        let Some(view) = session.view.as_ref().filter(|view| view.number == number) else {
+            return;
+        };
+        let from = from.and_then(|line| session.store.position(line).ok());
+        let Some(row) = view.next_hit(from, forward) else {
+            return;
+        };
+        let Some(line) = view.line_at(row).map(|at| session.store.id(at)) else {
+            return;
+        };
+        self.scroll(id, number, Goto::Line(line));
+        self.send(Update::Hit {
+            session: id,
+            view: number,
+            line,
+        });
     }
 
     fn apply(&mut self, id: SessionId) {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
-        if let Some(changed) = session.take_pending() {
-            let rows = session.update_view(changed);
-            self.send_rows(id, rows);
+        let changed = session.take_pending();
+        let trouble = session.trouble.take();
+        if let Some(changed) = changed {
+            let changed = session.update_view(changed);
+            self.send_rows(id, changed);
+        }
+        if let Some(problem) = trouble {
+            self.send(Update::Problem {
+                session: Some(id),
+                problem,
+            });
         }
     }
 
@@ -365,11 +660,13 @@ impl Core {
             return;
         };
         session.overview_due = None;
-        session.overview_sent = Some(Instant::now());
+        let started = Instant::now();
         let update = Update::Overview {
             session: id,
             overview: Arc::new(session.overview()),
         };
+        session.overview_cost = started.elapsed();
+        session.overview_sent = Some(Instant::now());
         self.send(update);
     }
 
@@ -406,11 +703,19 @@ impl Core {
                 let typed_field = session
                     .view
                     .as_ref()
-                    .is_some_and(|view| view.filter.text.contains('='));
+                    .map(|view| &view.filter)
+                    .into_iter()
+                    .chain(
+                        session
+                            .searching
+                            .as_ref()
+                            .map(|searching| &searching.filter),
+                    )
+                    .any(|filter| filter.text.contains('='));
                 if session.queue(lines) && typed_field {
                     session.take_pending();
-                    let rows = session.reset_view();
-                    self.send_rows(id, rows);
+                    let changed = session.reset_view();
+                    self.send_rows(id, changed);
                 }
             }
             FromReader::Retract(line) => {
@@ -419,9 +724,10 @@ impl Core {
                     return;
                 };
                 if let Some(at) = session.store.remove(line) {
+                    session.touched(at);
                     session.overview_due.get_or_insert_with(Instant::now);
-                    let rows = session.update_view(at);
-                    self.send_rows(id, rows);
+                    let changed = session.update_view(at);
+                    self.send_rows(id, changed);
                 }
             }
             FromReader::Marker(after, text) => {
@@ -431,8 +737,9 @@ impl Core {
                 };
                 session.markers.insert(after, text);
                 if let Ok(at) = session.store.position(after) {
-                    let rows = session.update_view(at);
-                    self.send_rows(id, rows);
+                    session.touched(at);
+                    let changed = session.update_view(at);
+                    self.send_rows(id, changed);
                 }
             }
             FromReader::Rotated {
@@ -447,11 +754,22 @@ impl Core {
                 session.note_file(epoch, number, name);
                 session.overview_due.get_or_insert_with(Instant::now);
             }
-            FromReader::Format { name, misfits } => session.set_format(epoch, name, misfits),
+            FromReader::Format { name, misfits } => {
+                let found = name.clone().filter(|_| running.format != name);
+                session.set_format(epoch, name, misfits);
+                if let Some(found) = found {
+                    self.read_as(source, found);
+                }
+            }
             FromReader::Status(status) => {
                 running.dead = matches!(status, Status::Failed(_));
                 running.retrying = matches!(status, Status::Retrying { .. });
                 let stuck = running.dead || running.retrying;
+                let reached = matches!(status, Status::Following | Status::Stopped) || running.live;
+                running.live = matches!(status, Status::Following);
+                if reached && self.connected(&[source]) {
+                    self.changed();
+                }
                 self.send(Update::Status {
                     session: id,
                     source,
@@ -508,27 +826,68 @@ impl Core {
             return;
         }
         session.loading_earlier = false;
-        let first = session.store.lines().first().map(|line| line.id);
+        let first = session.store.first();
         let held = session.store.len();
         let changed = session.take_pending();
+        let trouble = session.trouble.take();
         let added = session.store.len() - held;
         let prepended = first.is_some_and(|first| session.store.position(first) == Ok(added));
+        if added > 0 {
+            session.outdated();
+        }
         if prepended || changed.is_none() {
             let rows = session.prepend_view(added);
-            let (view, counts) = session.view.as_ref().map_or_else(Default::default, |view| {
-                (view.number, view.counts(&session.levels))
-            });
-            self.send(Update::Earlier {
-                session: id,
-                view,
-                rows,
-                counts,
-            });
+            self.prepended(id, rows);
         } else {
-            let rows = changed.and_then(|changed| session.update_view(changed));
-            self.send_rows(id, rows);
+            let changed = changed.and_then(|changed| session.update_view(changed));
+            self.send_rows(id, changed);
+        }
+        if let Some(problem) = trouble {
+            self.send(Update::Problem {
+                session: Some(id),
+                problem,
+            });
         }
         self.send_overview(id);
+    }
+
+    fn prepended(&mut self, id: SessionId, added: usize) {
+        let room = self.window;
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let Some(view) = &session.view else {
+            return self.send(Update::Earlier {
+                session: id,
+                view: 0,
+                trimmed: 0,
+                rows: Vec::new(),
+                before: 0,
+                total: 0,
+                counts: Default::default(),
+            });
+        };
+        let held = session.window;
+        let number = view.number;
+        let shown = held.end - held.start;
+        let (start, end, sent) = if held.start == 0 {
+            let sent = added.min(room);
+            let start = added - sent;
+            let end = (held.end + added).min(start.saturating_add(room));
+            (start, end, sent)
+        } else {
+            (held.start + added, held.end + added, 0)
+        };
+        let trimmed = shown + sent - (end - start);
+        self.publish(id, start, end, |view, lines| Update::Earlier {
+            session: id,
+            view: number,
+            trimmed,
+            rows: view.rows(lines, start..start + sent),
+            before: view.lines_before(start),
+            total: view.lines(),
+            counts: view.counts(lines.levels),
+        });
     }
 
     fn command(&mut self, command: Command) {
@@ -552,8 +911,23 @@ impl Core {
                 from,
                 before,
                 after,
-            } => self.fetch(session, request, filter, from, before, after),
+            } => {
+                let wanted = Wanted {
+                    request,
+                    from,
+                    before,
+                    after,
+                };
+                self.fetch(session, filter, wanted);
+            }
             Command::LoadEarlier(session) => self.load_earlier(session),
+            Command::Scroll { session, view, to } => self.scroll(session, view, to),
+            Command::FindHit {
+                session,
+                view,
+                from,
+                forward,
+            } => self.find_hit(session, view, from, forward),
             Command::Skip { session, file } => {
                 if let Some(session) = self.sessions.get(&session) {
                     session.skip(file);
@@ -665,6 +1039,7 @@ impl Core {
         let id = SessionId(self.opened);
         let mut session = Session::new(project, sources, stream);
         session.sync(&self.workspace, &mut self.spawner);
+        lock(&self.shows).entry(id).or_default();
         self.send(Update::Opened {
             request,
             session: id,
@@ -680,11 +1055,19 @@ impl Core {
             });
         }
         self.sessions.insert(id, session);
+        if let Some(held) = self.workspace.projects.iter_mut().find(|p| p.id == project) {
+            held.opened = Some(now());
+            self.changed();
+        }
         self.check_ready(id);
     }
 
     fn close(&mut self, id: SessionId) {
-        self.sessions.remove(&id);
+        let session = self.sessions.remove(&id);
+        let live: Vec<SourceId> = session.iter().flat_map(Session::live).collect();
+        if self.connected(&live) {
+            self.changed();
+        }
         lock(&self.shows).remove(&id);
         self.withdraw_questions();
     }
@@ -694,49 +1077,66 @@ impl Core {
             return;
         };
         session.shown += 1;
-        let (shows, shown) = (self.shows.clone(), session.shown);
-        let newer = move || lock(&shows).get(&id).is_some_and(|sent| *sent > shown);
-        if newer() {
+        session.searching = None;
+        if search::newer(&self.shows, id, session.shown) {
             return;
         }
         if !session.loading_earlier {
             self.apply(id);
         }
+        self.search(id, number, filter);
+    }
+
+    fn search(&mut self, id: SessionId, number: u64, filter: Filter) {
         let Some(session) = self.sessions.get_mut(&id) else {
             return;
         };
-        let lines = session.lines();
-        let mut view = View::new(number, filter, &lines);
-        let Some((from, rows)) = view.update_unless(&lines, 0, newer) else {
-            return;
+        let job = Search::Show {
+            session: id,
+            ticket: session.shown,
+            number,
+            filter: filter.clone(),
+            data: Snapshot::from(&*session),
         };
-        session.view = Some(view);
-        self.send_rows(id, Some((from, rows)));
+        session.searching = Some(Searching {
+            number,
+            filter,
+            from: usize::MAX,
+            again: false,
+        });
+        let _ = self.searches.send(job);
     }
 
-    fn fetch(
-        &mut self,
-        id: SessionId,
-        request: u64,
-        filter: Filter,
-        from: Option<LineId>,
-        before: usize,
-        after: usize,
-    ) {
+    fn searched(&mut self, id: SessionId, ticket: u64, mut view: View) {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        if session.shown != ticket || search::newer(&self.shows, id, ticket) {
+            return;
+        }
+        let Some(searching) = session.searching.take() else {
+            return;
+        };
+        if searching.again {
+            return self.search(id, searching.number, searching.filter);
+        }
+        view.update(&session.lines(), searching.from);
+        session.view = Some(view);
+        self.send_rows(id, Some(0));
+    }
+
+    fn fetch(&mut self, id: SessionId, filter: Filter, wanted: Wanted) {
         if self.sessions.get(&id).is_some_and(|s| !s.loading_earlier) {
             self.apply(id);
         }
-        let (lines, total, next, counts) = match self.sessions.get(&id) {
-            Some(session) => page(&session.lines(), filter, from, before, after),
-            None => (Vec::new(), 0, None, Counts::default()),
+        let Some(session) = self.sessions.get(&id) else {
+            return self.send(search::no_page(id, wanted.request));
         };
-        self.send(Update::Page {
+        let _ = self.searches.send(Search::Page {
             session: id,
-            request,
-            lines,
-            total,
-            next,
-            counts,
+            filter,
+            wanted,
+            data: Snapshot::from(session),
         });
     }
 
@@ -747,16 +1147,38 @@ impl Core {
                 self.workspace.sources.clone(),
             )
         });
-        let keeps_past = matches!(change, Change::RenameProject(..) | Change::SetHistory(_));
+        let keeps_past = matches!(
+            change,
+            Change::RenameProject(..) | Change::SetHistory(_) | Change::ForgetServer(_)
+        );
+        let forgotten = match &change {
+            Change::ForgetServer(name) => self
+                .workspace
+                .servers
+                .iter()
+                .find(|server| server.name == *name)
+                .cloned(),
+            _ => None,
+        };
         let format_changed = match &change {
             Change::SetFormat(source, _) => Some(*source),
             _ => None,
         };
+        let creates = matches!(
+            change,
+            Change::CreateProject(_) | Change::DuplicateProject(_)
+        );
         if let Err(problem) = self.workspace.apply(change) {
             return self.problem(problem);
         }
+        if creates && let Some(project) = self.workspace.projects.first_mut() {
+            project.created = Some(now());
+        }
         if past.is_some() || !keeps_past {
             self.past = past;
+        }
+        if let Some(server) = forgotten {
+            self.spawner.connections.replace(&[server], &[]);
         }
         self.changed();
         self.follow_workspace(format_changed);
@@ -766,8 +1188,10 @@ impl Core {
         let Some((projects, sources)) = self.past.take() else {
             return;
         };
+        let newer = self.workspace.clone();
         self.workspace.projects = projects;
         self.workspace.sources = sources;
+        self.workspace.keep_activity(&newer);
         self.changed();
         self.follow_workspace(None);
     }
@@ -888,7 +1312,7 @@ impl Core {
                 ));
                 continue;
             };
-            let name = rotation(name).0;
+            let name = &base_name(name);
             let location = Location::ThisComputer;
             match self
                 .workspace
@@ -942,59 +1366,156 @@ fn apply_at(session: &Session) -> Option<Instant> {
 }
 
 fn apply_delay(session: &Session) -> Duration {
-    let after = session.pending_first.map_or(0, |first| {
-        let lines = session.store.lines();
-        lines.len() - lines.partition_point(|line| line.id < first)
-    });
+    let after = session
+        .pending_first
+        .map_or(0, |first| session.store.len() - session.store.before(first));
     if after > LATE { APPLY_LATE } else { APPLY }
 }
 
 fn overview_at(session: &Session) -> Option<Instant> {
     let due = session.overview_due?;
-    Some(
-        session
-            .overview_sent
-            .map_or(due, |sent| due.max(sent + OVERVIEW)),
-    )
+    Some(session.overview_sent.map_or(due, |sent| {
+        due.max(sent + OVERVIEW.max(session.overview_cost * OVERVIEW_SHARE))
+    }))
 }
 
-type Page = (Vec<Arc<Line>>, usize, Option<LineId>, Counts);
+#[cfg(test)]
+mod tests {
+    use pulse_core::{Line, LineId, Row, UNMAPPED};
 
-fn page(lines: &Lines, filter: Filter, from: Option<LineId>, before: usize, after: usize) -> Page {
-    let filter = Filter {
-        only_matches: true,
-        ..filter
+    use super::*;
+    use crate::{
+        everything,
+        testing::{TestFiles, TestKeeper, TestServers, parts},
     };
-    let mut view = View::new(0, filter, lines);
-    let (_, rows) = view.update(lines, 0);
-    let counts = view.counts(lines.levels);
-    let found: Vec<_> = rows
-        .into_iter()
-        .filter_map(|row| match row {
-            Row::Line { line, .. } => Some(line),
-            Row::Marker { .. } => None,
+
+    fn line(at: i64) -> Arc<Line> {
+        Arc::new(Line {
+            id: LineId {
+                at,
+                source: SourceId(1),
+                file: 1,
+                offset: 0,
+            },
+            severity: None,
+            message: "".into(),
+            fields: Vec::new(),
+            raw: "".into(),
+            fits: true,
         })
-        .collect();
-    let total = found.len();
-    let at = match from {
-        Some(from) => found.partition_point(|line| line.id < from),
-        None if after == 0 => total,
-        None => 0,
-    };
-    let start = at.saturating_sub(before);
-    let end = at.saturating_add(after).min(total);
-    let next = found.get(end).map(|line| line.id);
-    (found[start..end].to_vec(), total, next, counts)
-}
+    }
 
-pub fn everything() -> Filter {
-    Filter {
-        text: String::new(),
-        match_case: false,
-        regex: false,
-        only_matches: false,
-        range: Selection::everything(i64::MIN),
-        hidden_files: Default::default(),
-        hidden_levels: Default::default(),
+    struct Stage {
+        core: Core,
+        jobs: mpsc::Receiver<Search>,
+        updates: async_channel::Receiver<Update>,
+        session: SessionId,
+    }
+
+    impl Stage {
+        fn new() -> Self {
+            let parts = parts(
+                &TestFiles::default(),
+                &TestServers::default(),
+                &TestKeeper::default(),
+            );
+            let (events, _) = mpsc::channel();
+            let (alive, _) = mpsc::channel();
+            let (searches, jobs) = mpsc::channel();
+            let (outgoing, updates) = async_channel::bounded(UPDATES);
+            let mut core = Core::new(parts, events, alive, searches, outgoing, Shows::default());
+            core.open(1, UNMAPPED, None, false);
+            let session = SessionId(1);
+            Self {
+                core,
+                jobs,
+                updates,
+                session,
+            }
+        }
+
+        fn arrive(&mut self, at: impl IntoIterator<Item = i64>) {
+            let session = self.core.sessions.get_mut(&self.session).unwrap();
+            session.queue(at.into_iter().map(line).collect());
+            self.core.apply(self.session);
+        }
+
+        fn show(&mut self, view: u64) {
+            *lock(&self.core.shows).entry(self.session).or_default() += 1;
+            self.core.show(self.session, view, everything());
+        }
+
+        fn finish_search(&mut self) {
+            let job = self.jobs.try_recv().unwrap();
+            let event = job.run(&self.core.shows).unwrap();
+            self.core.handle(event);
+        }
+
+        fn shown(&self) -> Vec<(u64, Vec<i64>)> {
+            std::iter::from_fn(|| self.updates.try_recv().ok())
+                .filter_map(|update| match update {
+                    Update::Rows { view, rows, .. } => Some((
+                        view,
+                        rows.iter()
+                            .filter_map(|row| match row {
+                                Row::Line { line, .. } => Some(line.id.at),
+                                Row::Marker { .. } => None,
+                            })
+                            .collect(),
+                    )),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn lines_that_arrive_during_a_search_are_part_of_its_result() {
+        let mut stage = Stage::new();
+        stage.arrive([10, 20, 30]);
+        stage.show(1);
+        stage.arrive([5, 25, 40]);
+        assert!(stage.shown().is_empty());
+        stage.finish_search();
+        assert_eq!(stage.shown(), [(1, vec![5, 10, 20, 25, 30, 40])]);
+    }
+
+    #[test]
+    fn a_search_over_lines_that_were_dropped_is_done_again() {
+        let mut stage = Stage::new();
+        stage.arrive([10, 20]);
+        stage.show(1);
+        let session = stage.core.sessions.get_mut(&stage.session).unwrap();
+        session.store.retain(|line| line.at != 10);
+        session.reset_view();
+        stage.finish_search();
+        assert!(stage.shown().is_empty());
+        stage.finish_search();
+        assert_eq!(stage.shown(), [(1, vec![20])]);
+    }
+
+    #[test]
+    fn a_result_nobody_waits_for_is_not_sent() {
+        let mut stage = Stage::new();
+        stage.arrive([10]);
+        stage.show(1);
+        let first = stage.jobs.try_recv().unwrap();
+        let finished = first.run(&stage.core.shows).unwrap();
+        stage.show(2);
+        stage.core.handle(finished);
+        assert!(stage.shown().is_empty());
+        stage.finish_search();
+        assert_eq!(stage.shown(), [(2, vec![10])]);
+    }
+
+    #[test]
+    fn lines_that_move_many_rows_are_applied_less_often() {
+        let mut session = Session::new(ProjectId(1), None, true);
+        session.queue((10..3_000).map(line).collect());
+        session.take_pending();
+        session.queue(vec![line(5_000)]);
+        assert_eq!(apply_delay(&session), APPLY);
+        session.queue(vec![line(1)]);
+        assert_eq!(apply_delay(&session), APPLY_LATE);
     }
 }

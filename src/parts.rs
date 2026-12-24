@@ -2,11 +2,17 @@ use std::sync::Arc;
 
 use pulse_core::{Format, Keeper, Place, Problem, Servers, Workspace};
 
+use crate::Diagnostics;
+
+pub const WINDOW: usize = 20_000;
+
 pub struct Parts {
     pub this_computer: Arc<dyn Place>,
     pub servers: Arc<dyn Servers>,
     pub formats: Vec<Arc<dyn Format>>,
     pub keeper: Box<dyn Keeper>,
+    pub diagnostics: Option<Diagnostics>,
+    pub window: usize,
 }
 
 pub struct ReadOnly(pub Box<dyn Keeper>);

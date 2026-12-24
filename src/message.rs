@@ -5,6 +5,14 @@ use pulse_core::{
     Problem, ProjectId, Question, Row, Sample, Server, SessionId, SourceId, Status, Workspace,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goto {
+    Older,
+    Newer,
+    Latest,
+    Line(LineId),
+}
+
 #[derive(Debug)]
 pub enum Command {
     Open {
@@ -28,6 +36,17 @@ pub enum Command {
         filter: Filter,
     },
     LoadEarlier(SessionId),
+    Scroll {
+        session: SessionId,
+        view: u64,
+        to: Goto,
+    },
+    FindHit {
+        session: SessionId,
+        view: u64,
+        from: Option<LineId>,
+        forward: bool,
+    },
     Skip {
         session: SessionId,
         file: FileId,
@@ -91,15 +110,26 @@ pub enum Update {
     Rows {
         session: SessionId,
         view: u64,
+        trimmed: usize,
         from: usize,
         rows: Vec<Row>,
+        before: usize,
+        total: usize,
         counts: Counts,
     },
     Earlier {
         session: SessionId,
         view: u64,
+        trimmed: usize,
         rows: Vec<Row>,
+        before: usize,
+        total: usize,
         counts: Counts,
+    },
+    Hit {
+        session: SessionId,
+        view: u64,
+        line: LineId,
     },
     Overview {
         session: SessionId,
