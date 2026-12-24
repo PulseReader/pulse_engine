@@ -85,6 +85,10 @@ pub enum Command {
         session: SessionId,
         source: SourceId,
     },
+    Disconnect {
+        session: SessionId,
+        source: SourceId,
+    },
     Answer {
         question: u64,
         answer: Answer,

@@ -10,9 +10,9 @@ use std::{
 };
 
 use pulse_core::{
-    Assembler, CUSTOM_PATTERN, FieldRole, FileId, FileInfo, FileSet, Format, Line, LineId, Load,
-    Millis, PatternFormat, Place, Problem, ProblemKind, Reader, Source, Splitter, Status, age,
-    dated, first_number, group_files, live_file, rotation, unpacked_name,
+    Assembler, CUSTOM_PATTERN, FieldRole, FileId, FileInfo, FileSet, Format, Formats, Line, LineId,
+    Load, Millis, PatternFormat, Place, Problem, ProblemKind, Reader, Source, Splitter, Status,
+    age, dated, first_number, group_files, live_file, rotation, unpacked_name,
 };
 
 use crate::{
@@ -204,7 +204,7 @@ fn start_of_last_lines(
 fn first_since(
     reader: &mut dyn Reader,
     file: &FileInfo,
-    format: &dyn Format,
+    formats: &Formats,
     from: u64,
     cutoff: Millis,
     control: &Control,
@@ -215,9 +215,9 @@ fn first_since(
     let mut look = |offset: u64, text: std::borrow::Cow<'_, str>| {
         let time = found
             .is_none()
-            .then(|| format.parse(&text, file))
+            .then(|| formats.read(&text, file))
             .flatten()
-            .and_then(|parsed| parsed.at);
+            .and_then(|(_, parsed)| parsed.at);
         if time.is_some_and(|time| time >= cutoff) {
             found = Some(offset);
         }
@@ -242,13 +242,13 @@ fn first_since(
 fn start_of_time(
     reader: &mut dyn Reader,
     file: &FileInfo,
-    format: Option<&dyn Format>,
+    formats: &Formats,
     cutoff: Millis,
     control: &Control,
 ) -> Result<u64, Problem> {
-    let Some(format) = format else {
+    if formats.preferred().is_none() {
         return Ok(0);
-    };
+    }
     let mut buffer = vec![0; BLOCK];
     let mut at = file.size;
     while at > 0 {
@@ -266,9 +266,10 @@ fn start_of_time(
         let mut offset = at + skip as u64;
         for line in buffer[skip..read].split_inclusive(|b| *b == b'\n') {
             let text = String::from_utf8_lossy(line);
-            if let Some(time) = format.parse(text.trim_end(), file).and_then(|p| p.at) {
+            let read = formats.read(text.trim_end(), file);
+            if let Some(time) = read.and_then(|(_, parsed)| parsed.at) {
                 if time < cutoff {
-                    return first_since(reader, file, format, offset, cutoff, control);
+                    return first_since(reader, file, formats, offset, cutoff, control);
                 }
                 break;
             }
@@ -424,24 +425,21 @@ impl Job {
         }
     }
 
-    fn pick_format(
-        &self,
-        reader: &mut dyn Reader,
-        set: &FileSet,
-    ) -> Result<Option<Arc<dyn Format>>, Problem> {
+    fn pick_format(&self, reader: &mut dyn Reader, set: &FileSet) -> Result<Formats, Problem> {
         let custom = PatternFormat::new(&self.pattern)
             .ok()
             .map(|format| Arc::new(format) as Arc<dyn Format>);
+        let others: Vec<_> = custom.iter().chain(&self.formats).cloned().collect();
         if let Some(name) = &self.source.format {
             if name.eq_ignore_ascii_case(CUSTOM_PATTERN) {
-                return Ok(custom);
+                return Ok(Formats::new(custom, others));
             }
             let chosen = self
                 .formats
                 .iter()
                 .find(|format| format.name().eq_ignore_ascii_case(name));
             if let Some(chosen) = chosen {
-                return Ok(Some(chosen.clone()));
+                return Ok(Formats::new(Some(chosen.clone()), others));
             }
         }
         let mut buffer = vec![0; BLOCK];
@@ -457,7 +455,7 @@ impl Job {
             }
         }
         let Some((file, read)) = sampled else {
-            return Ok(None);
+            return Ok(Formats::new(None, others));
         };
         let text = String::from_utf8_lossy(&buffer[..read]);
         let sample: Vec<_> = text
@@ -465,31 +463,41 @@ impl Job {
             .filter(|line| !line.trim().is_empty() && !line.starts_with([' ', '\t']))
             .take(SAMPLE)
             .collect();
-        Ok(self
+        let most = |fits: usize| fits > 0 && fits * 2 >= sample.len();
+        let fits: Vec<_> = self
             .formats
             .iter()
             .chain(custom.iter())
-            .find(|format| {
+            .map(|format| {
                 let fits = sample
                     .iter()
                     .filter(|line| format.parse(line, file).is_some())
                     .count();
-                fits > 0 && fits * 2 >= sample.len()
+                (format, fits)
             })
-            .cloned())
+            .collect();
+        let read_by_any = sample
+            .iter()
+            .filter(|line| others.iter().any(|f| f.parse(line, file).is_some()))
+            .count();
+        let preferred = fits
+            .iter()
+            .find(|(_, fits)| most(*fits))
+            .or_else(|| {
+                most(read_by_any)
+                    .then(|| fits.iter().rev().max_by_key(|(_, fits)| *fits))
+                    .flatten()
+            })
+            .map(|(format, _)| (*format).clone());
+        Ok(Formats::new(preferred, others))
     }
 
-    fn assembler(&self, format: Option<Arc<dyn Format>>) -> Assembler {
-        let roles = format
-            .as_ref()
-            .and_then(|format| self.roles.get(format.name()))
-            .cloned()
-            .unwrap_or_default();
-        Assembler::new(self.source.id, format, roles)
+    fn assembler(&self, formats: Formats) -> Assembler {
+        Assembler::new(self.source.id, formats, self.roles.clone())
     }
 
     fn load(&self, reader: &mut dyn Reader, set: &FileSet) -> Result<State, Problem> {
-        let format = self.pick_format(reader, set)?;
+        let formats = self.pick_format(reader, set)?;
         let count = set.files.len() as u32;
         let numbered: Vec<_> = set
             .files
@@ -529,8 +537,7 @@ impl Job {
                 match jumpable(reader, file) {
                     Ok(Some(whole)) => {
                         if let Some(cutoff) = cutoff {
-                            let format = format.as_deref();
-                            start = start_of_time(reader, &whole, format, cutoff, &self.control)?;
+                            start = start_of_time(reader, &whole, &formats, cutoff, &self.control)?;
                         } else {
                             let (at, found) = start_of_last_lines(
                                 reader,
@@ -571,7 +578,7 @@ impl Job {
         };
         let start = plan.first().map_or(0, |first| first.2);
         let mut state = State {
-            assembler: self.assembler(format),
+            assembler: self.assembler(formats),
             current: Tracked {
                 number,
                 head: head(reader, &info)?,
@@ -770,12 +777,12 @@ impl Job {
         if *newest == state.current.info && state.current.splitter.position() >= newest.size {
             return Ok(());
         }
-        let undecided = state.assembler.format_name().is_none()
+        let undecided = state.assembler.is_undecided()
             && state.current.last.is_none()
             && state.current.tail.is_none()
             && newest.size > 0;
-        if undecided && let Some(format) = self.pick_format(reader, set)? {
-            state.assembler = self.assembler(Some(format));
+        if undecided {
+            state.assembler = self.assembler(self.pick_format(reader, set)?);
         }
         let another = newest.path != state.current.info.path
             && set.files.iter().any(|f| f.path == state.current.info.path);

@@ -12,8 +12,8 @@ use std::{
 
 use pulse_core::{
     Bin, CUSTOM_PATTERN, ERROR_SEVERITY, FieldRole, FileId, FileOverview, Filter, Format, LevelSet,
-    Line, LineId, Overview, Problem, ProblemKind, ProjectId, Source, SourceId, SourceOverview,
-    Status, Workspace, age, dated, rotation,
+    Line, LineId, Location, Overview, Problem, ProblemKind, ProjectId, Source, SourceId,
+    SourceOverview, Status, Workspace, age, dated, rotation,
 };
 
 use crate::{
@@ -395,6 +395,21 @@ impl Session {
             running.source.follow = on;
             running.control.follow.store(on, Ordering::Relaxed);
         }
+    }
+
+    pub fn disconnect(&mut self, id: SourceId, epoch: u64) -> Option<(Location, bool)> {
+        let running = self.sources.iter_mut().find(|r| r.source.id == id)?;
+        running.control.cancel.store(true, Ordering::Relaxed);
+        self.earlier.remove(&running.epoch);
+        let was_live = running.live;
+        running.epoch = epoch;
+        running.live = false;
+        running.retrying = false;
+        running.has_older = false;
+        running.loaded = true;
+        running.dead = true;
+        self.overview_due.get_or_insert_with(Instant::now);
+        Some((running.source.location.clone(), was_live))
     }
 
     pub fn skip(&self, file: FileId) {

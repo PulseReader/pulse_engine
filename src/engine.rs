@@ -987,6 +987,7 @@ impl Core {
                 on,
             } => self.follow(session, source, on),
             Command::TryNow { session, source } => self.try_now(session, source),
+            Command::Disconnect { session, source } => self.disconnect(session, source),
             Command::Answer { question, answer } => {
                 if let Some((_, reply)) = self.questions.remove(&question) {
                     let _ = reply.send(answer);
@@ -1250,6 +1251,34 @@ impl Core {
         } else {
             running.control.try_now.store(true, Ordering::Relaxed);
         }
+    }
+
+    fn disconnect(&mut self, id: SessionId, source: SourceId) {
+        self.apply(id);
+        self.spawner.next_epoch += 1;
+        let epoch = self.spawner.next_epoch;
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
+        let Some((location, was_live)) = session.disconnect(source, epoch) else {
+            return;
+        };
+        if was_live && self.connected(&[source]) {
+            self.changed();
+        }
+        self.send(Update::Status {
+            session: id,
+            source,
+            status: Status::Disconnected,
+        });
+        self.finish_earlier(id);
+        self.check_ready(id);
+        if let Location::Server(name) = location
+            && !self.wanted(&name)
+        {
+            self.spawner.connections.close(&name);
+        }
+        self.withdraw_questions();
     }
 
     fn try_line(&self, project: ProjectId, format: &str, line: &str) -> Sample {

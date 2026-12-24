@@ -90,6 +90,10 @@ impl Connections {
         }
     }
 
+    pub fn close(&self, name: &str) {
+        lock(&self.open).remove(name);
+    }
+
     pub fn add(&self, server: Server) {
         lock(&self.open).remove(&server.name);
         lock(&self.added).insert(server.name.clone(), server);
