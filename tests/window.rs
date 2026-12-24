@@ -58,8 +58,8 @@ fn scroll(front: &mut Front, to: Goto) -> (usize, usize) {
         matches!(update, Update::Rows { .. } | Update::Earlier { .. })
     });
     match update {
-        Update::Rows { before, total, .. } | Update::Earlier { before, total, .. } => {
-            (before, total)
+        Update::Rows { start, length, .. } | Update::Earlier { start, length, .. } => {
+            (start, length)
         }
         _ => unreachable!(),
     }
@@ -72,13 +72,15 @@ fn only_a_window_of_rows_is_sent_and_it_moves_both_ways() {
     let mut front = open(&files);
     assert_eq!(span(&front.rows), (900, 999));
 
-    assert_eq!(scroll(&mut front, Goto::Older), (850, 1_000));
-    assert_eq!(span(&front.rows), (850, 949));
-    assert_eq!(scroll(&mut front, Goto::Older), (800, 1_000));
-    assert_eq!(span(&front.rows), (800, 899));
-
-    assert_eq!(scroll(&mut front, Goto::Newer), (850, 1_000));
-    assert_eq!(span(&front.rows), (850, 949));
+    assert_eq!(scroll(&mut front, Goto::Row(500)), (450, 1_000));
+    assert_eq!(span(&front.rows), (450, 549));
+    assert_eq!(scroll(&mut front, Goto::Row(0)), (0, 1_000));
+    assert_eq!(span(&front.rows), (0, 99));
+    assert_eq!(scroll(&mut front, Goto::Row(5_000)), (900, 1_000));
+    assert_eq!(span(&front.rows), (900, 999));
+    assert_eq!(scroll(&mut front, Goto::Row(200)), (150, 1_000));
+    front.show(everything());
+    assert_eq!(span(&front.rows), (150, 249));
     assert_eq!(scroll(&mut front, Goto::Latest), (900, 1_000));
     assert_eq!(span(&front.rows), (900, 999));
 }
@@ -96,7 +98,7 @@ fn new_lines_slide_the_window_only_while_it_shows_the_latest() {
     });
     assert_eq!(span(&front.rows), (210, 309));
 
-    scroll(&mut front, Goto::Older);
+    scroll(&mut front, Goto::Row(210));
     assert_eq!(span(&front.rows), (160, 259));
     files.append(PATH, &numbered(310..320));
     front.wait(
