@@ -1,0 +1,10 @@
+[package]
+name = "pulse_engine"
+version = "0.1.0"
+edition = "2024"
+description = "Runs PulseReader's loading, searching and following away from the window"
+publish = false
+
+[dependencies]
+pulse_core = { git = "ssh://git@github.com/PulseReader/pulse_core.git", branch = "main" }
+async-channel = "2"

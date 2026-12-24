@@ -1,0 +1,22 @@
+use std::sync::Arc;
+
+use pulse_core::{Format, Keeper, Place, Problem, Servers, Workspace};
+
+pub struct Parts {
+    pub this_computer: Arc<dyn Place>,
+    pub servers: Arc<dyn Servers>,
+    pub formats: Vec<Arc<dyn Format>>,
+    pub keeper: Box<dyn Keeper>,
+}
+
+pub struct ReadOnly(pub Box<dyn Keeper>);
+
+impl Keeper for ReadOnly {
+    fn load(&mut self) -> Result<Workspace, Problem> {
+        self.0.load()
+    }
+
+    fn save(&mut self, _: &Workspace) -> Result<(), Problem> {
+        Ok(())
+    }
+}

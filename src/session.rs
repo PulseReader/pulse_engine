@@ -1,0 +1,465 @@
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Instant,
+};
+
+use pulse_core::{
+    Bin, CUSTOM_PATTERN, ERROR_SEVERITY, FieldRole, FileId, FileOverview, Format, LevelSet, Line,
+    LineId, LineStore, Overview, Problem, ProblemKind, ProjectId, Source, SourceId, SourceOverview,
+    Status, Workspace, age, rotation,
+};
+
+use crate::{
+    connect::{Connections, lock},
+    engine::Event,
+    reader::{Control, FromReader, Job},
+    view::{Lines, View},
+};
+
+const BINS: i64 = 120;
+
+struct Tally {
+    lines: usize,
+    start: i64,
+    end: i64,
+    bins: Vec<Bin>,
+}
+
+pub(crate) struct Spawner {
+    pub formats: Vec<Arc<dyn Format>>,
+    pub connections: Arc<Connections>,
+    pub events: mpsc::Sender<Event>,
+    pub alive: mpsc::Sender<()>,
+    pub in_flight: Arc<AtomicUsize>,
+    pub next_epoch: u64,
+}
+
+pub(crate) struct Running {
+    pub epoch: u64,
+    pub source: Source,
+    pattern: String,
+    roles: HashMap<String, HashMap<String, FieldRole>>,
+    pub control: Arc<Control>,
+    pub format: Option<String>,
+    misfits: usize,
+    files: BTreeMap<u32, String>,
+    pub has_older: bool,
+    pub loaded: bool,
+    pub dead: bool,
+    pub retrying: bool,
+}
+
+pub(crate) struct Session {
+    pub project: ProjectId,
+    selected: Option<Vec<SourceId>>,
+    stream: bool,
+    pub levels: LevelSet,
+    pub store: LineStore,
+    pub markers: BTreeMap<LineId, Arc<str>>,
+    pub fields: HashSet<Arc<str>>,
+    pub sources: Vec<Running>,
+    pub pending: Vec<Arc<Line>>,
+    pub pending_since: Option<Instant>,
+    pub pending_first: Option<LineId>,
+    pub view: Option<View>,
+    pub earlier: HashSet<u64>,
+    pub loading_earlier: bool,
+    pub ready: bool,
+    pub shown: u64,
+    pub overview_due: Option<Instant>,
+    pub overview_sent: Option<Instant>,
+}
+
+fn roles_of(
+    workspace: &Workspace,
+    project: ProjectId,
+) -> HashMap<String, HashMap<String, FieldRole>> {
+    let mut roles: HashMap<String, HashMap<String, FieldRole>> = HashMap::new();
+    if let Some(project) = workspace.project(project) {
+        for (key, role) in &project.roles {
+            roles
+                .entry(key.format.clone())
+                .or_default()
+                .insert(key.field.clone(), *role);
+        }
+    }
+    roles
+}
+
+impl Running {
+    fn start(source: Source, workspace: &Workspace, stream: bool, spawner: &mut Spawner) -> Self {
+        spawner.next_epoch += 1;
+        let epoch = spawner.next_epoch;
+        let project = workspace.project(source.project);
+        let pattern = project.map_or_else(String::new, |p| p.pattern.clone());
+        let roles = roles_of(workspace, source.project);
+        let control = Arc::new(Control::default());
+        control
+            .follow
+            .store(stream && source.follow, Ordering::Relaxed);
+        let job = Job {
+            epoch,
+            in_flight: spawner.in_flight.clone(),
+            source: source.clone(),
+            formats: spawner.formats.clone(),
+            pattern: pattern.clone(),
+            roles: roles.clone(),
+            connections: spawner.connections.clone(),
+            control: control.clone(),
+            events: spawner.events.clone(),
+        };
+        let (events, alive) = (spawner.events.clone(), spawner.alive.clone());
+        thread::spawn(move || {
+            let _alive = alive;
+            if catch_unwind(AssertUnwindSafe(|| job.run())).is_err() {
+                let problem = Problem::new(
+                    ProblemKind::Internal,
+                    "Reading a source stopped unexpectedly.",
+                    "Open it again.",
+                );
+                for message in [
+                    FromReader::Problem(problem.clone()),
+                    FromReader::Status(Status::Failed(problem)),
+                    FromReader::Loaded,
+                ] {
+                    let _ = events.send(Event::Reader { epoch, message });
+                }
+            }
+        });
+        Self {
+            epoch,
+            source,
+            pattern,
+            roles,
+            control,
+            format: None,
+            misfits: 0,
+            files: BTreeMap::new(),
+            has_older: false,
+            loaded: false,
+            dead: false,
+            retrying: false,
+        }
+    }
+
+    fn stale(&self, source: &Source, workspace: &Workspace) -> bool {
+        let held = &self.source;
+        if (
+            &held.location,
+            &held.folder,
+            &held.name,
+            &held.format,
+            held.load,
+        ) != (
+            &source.location,
+            &source.folder,
+            &source.name,
+            &source.format,
+            source.load,
+        ) {
+            return true;
+        }
+        let pattern = workspace
+            .project(source.project)
+            .map_or("", |p| p.pattern.as_str());
+        let roles = roles_of(workspace, source.project);
+        match &self.format {
+            Some(format) => {
+                (format == CUSTOM_PATTERN && pattern != self.pattern)
+                    || roles.get(format) != self.roles.get(format)
+            }
+            None => pattern != self.pattern || roles != self.roles,
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.control.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Session {
+    pub fn new(project: ProjectId, selected: Option<Vec<SourceId>>, stream: bool) -> Self {
+        Self {
+            project,
+            selected,
+            stream,
+            levels: LevelSet::default(),
+            store: LineStore::default(),
+            markers: BTreeMap::new(),
+            fields: HashSet::new(),
+            sources: Vec::new(),
+            pending: Vec::new(),
+            pending_since: None,
+            pending_first: None,
+            view: None,
+            earlier: HashSet::new(),
+            loading_earlier: false,
+            ready: false,
+            shown: 0,
+            overview_due: None,
+            overview_sent: None,
+        }
+    }
+
+    pub fn include(&mut self, source: SourceId) {
+        if let Some(selected) = &mut self.selected {
+            selected.push(source);
+        }
+    }
+
+    pub fn lines(&self) -> Lines<'_> {
+        Lines {
+            lines: self.store.lines(),
+            markers: &self.markers,
+            levels: &self.levels,
+            fields: &self.fields,
+        }
+    }
+
+    pub fn update_view(&mut self, changed: usize) -> Option<(usize, Vec<pulse_core::Row>)> {
+        let lines = Lines {
+            lines: self.store.lines(),
+            markers: &self.markers,
+            levels: &self.levels,
+            fields: &self.fields,
+        };
+        self.view.as_mut().map(|view| view.update(&lines, changed))
+    }
+
+    pub fn prepend_view(&mut self, count: usize) -> Vec<pulse_core::Row> {
+        let lines = Lines {
+            lines: self.store.lines(),
+            markers: &self.markers,
+            levels: &self.levels,
+            fields: &self.fields,
+        };
+        self.view
+            .as_mut()
+            .map_or_else(Vec::new, |view| view.prepend(&lines, count))
+    }
+
+    pub fn reset_view(&mut self) -> Option<(usize, Vec<pulse_core::Row>)> {
+        let lines = Lines {
+            lines: self.store.lines(),
+            markers: &self.markers,
+            levels: &self.levels,
+            fields: &self.fields,
+        };
+        self.view.as_mut().map(|view| {
+            view.reset(&lines);
+            view.update(&lines, 0)
+        })
+    }
+
+    pub fn sync(&mut self, workspace: &Workspace, spawner: &mut Spawner) -> bool {
+        self.levels = workspace
+            .project(self.project)
+            .map_or_else(LevelSet::default, |p| p.levels.clone());
+        let desired: Vec<Source> = workspace
+            .sources_of(self.project)
+            .filter(|s| self.selected.as_ref().is_none_or(|ids| ids.contains(&s.id)))
+            .cloned()
+            .collect();
+        let gone: Vec<SourceId> = self
+            .sources
+            .iter()
+            .filter(|running| {
+                !desired.iter().any(|source| {
+                    source.id == running.source.id && !running.stale(source, workspace)
+                })
+            })
+            .map(|running| running.source.id)
+            .collect();
+        let dropped = !gone.is_empty();
+        for id in gone {
+            self.drop_source(id);
+        }
+        let mut added = false;
+        for source in desired {
+            if self.sources.iter().all(|r| r.source.id != source.id) {
+                self.sources
+                    .push(Running::start(source, workspace, self.stream, spawner));
+                added = true;
+            }
+        }
+        if added {
+            self.ready = false;
+        }
+        dropped
+    }
+
+    fn drop_source(&mut self, id: SourceId) {
+        if let Some(at) = self.sources.iter().position(|r| r.source.id == id) {
+            let running = self.sources.remove(at);
+            self.earlier.remove(&running.epoch);
+        }
+        self.store.retain(|line| line.id.source != id);
+        self.pending.retain(|line| line.id.source != id);
+        self.markers.retain(|after, _| after.source != id);
+        self.overview_due.get_or_insert_with(Instant::now);
+    }
+
+    pub fn restart(&mut self, id: SourceId, workspace: &Workspace, spawner: &mut Spawner) {
+        let Some(source) = workspace.source(id).cloned() else {
+            return;
+        };
+        self.drop_source(id);
+        self.sources
+            .push(Running::start(source, workspace, self.stream, spawner));
+        self.ready = false;
+    }
+
+    pub fn running(&mut self, epoch: u64) -> Option<&mut Running> {
+        self.sources.iter_mut().find(|r| r.epoch == epoch)
+    }
+
+    pub fn source(&self, id: SourceId) -> Option<&Running> {
+        self.sources.iter().find(|r| r.source.id == id)
+    }
+
+    pub fn follow(&mut self, id: SourceId, on: bool) {
+        if let Some(running) = self.sources.iter_mut().find(|r| r.source.id == id) {
+            running.source.follow = on;
+            running.control.follow.store(on, Ordering::Relaxed);
+        }
+    }
+
+    pub fn skip(&self, file: FileId) {
+        if let Some(running) = self.source(file.source) {
+            lock(&running.control.skip).insert(file.file);
+        }
+    }
+
+    pub fn queue(&mut self, lines: Vec<Arc<Line>>) -> bool {
+        let mut new_field = false;
+        for line in &lines {
+            for (name, _) in &line.fields {
+                if !self.fields.contains(name) {
+                    self.fields.insert(name.clone());
+                    new_field = true;
+                }
+            }
+        }
+        self.pending_first = self
+            .pending_first
+            .into_iter()
+            .chain(lines.iter().map(|line| line.id))
+            .min();
+        self.pending.extend(lines);
+        self.pending_since.get_or_insert_with(Instant::now);
+        new_field
+    }
+
+    pub fn take_pending(&mut self) -> Option<usize> {
+        self.pending_since = None;
+        self.pending_first = None;
+        if self.pending.is_empty() {
+            return None;
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let changed = self.store.add(pending, |_| {});
+        if changed.is_some() {
+            self.overview_due.get_or_insert_with(Instant::now);
+        }
+        changed
+    }
+
+    pub fn note_file(&mut self, epoch: u64, number: u32, name: String) {
+        if let Some(running) = self.running(epoch) {
+            running.files.insert(number, name);
+        }
+    }
+
+    pub fn rotated(&mut self, epoch: u64, through: u32, shift: u32, first: u32) {
+        if let Some(running) = self.running(epoch) {
+            for name in running.files.range_mut(..=through).map(|(_, name)| name) {
+                let number = first + age(name, first) + shift - 1;
+                let (base, _) = rotation(name);
+                *name = format!("{base}.{number}");
+            }
+        }
+    }
+
+    pub fn set_format(&mut self, epoch: u64, name: Option<String>, misfits: usize) {
+        if let Some(running) = self.running(epoch) {
+            running.format = name;
+            running.misfits = misfits;
+        }
+    }
+
+    pub fn overview(&self) -> Overview {
+        let lines = self.store.lines();
+        let span = lines
+            .first()
+            .zip(lines.last())
+            .map(|(first, last)| (first.id.at, last.id.at));
+        let (start, end) = span.map_or((0, 0), |(start, end)| (start, end.saturating_add(1)));
+        let width = (end.saturating_sub(start) / BINS).saturating_add(1);
+        let count = (end.saturating_sub(start).max(1) as u64).div_ceil(width as u64) as usize;
+        let mut files: HashMap<FileId, Tally> = HashMap::new();
+        for line in lines {
+            let error = line
+                .severity
+                .as_ref()
+                .and_then(|severity| self.levels.resolve(severity))
+                .is_some_and(|level| level.severity >= ERROR_SEVERITY);
+            let tally = files.entry(line.id.file_id()).or_insert_with(|| Tally {
+                lines: 0,
+                start: line.id.at,
+                end: line.id.at,
+                bins: vec![Bin::default(); count],
+            });
+            tally.lines += 1;
+            tally.end = line.id.at;
+            if let Some(bin) = tally
+                .bins
+                .get_mut((line.id.at.saturating_sub(start) / width) as usize)
+            {
+                bin.total += 1;
+                bin.errors += u32::from(error);
+            }
+        }
+        let sources = self
+            .sources
+            .iter()
+            .map(|running| SourceOverview {
+                source: running.source.id,
+                format: running.format.clone(),
+                misfits: running.misfits,
+                files: running
+                    .files
+                    .iter()
+                    .map(|(number, name)| {
+                        let file = FileId {
+                            source: running.source.id,
+                            file: *number,
+                        };
+                        let held = files.get(&file);
+                        FileOverview {
+                            file,
+                            name: name.clone(),
+                            lines: held.map_or(0, |tally| tally.lines),
+                            start: held.map_or(0, |tally| tally.start),
+                            end: held.map_or(0, |tally| tally.end),
+                            bins: held.map_or_else(Vec::new, |tally| tally.bins.clone()),
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
+        Overview {
+            span,
+            has_earlier: self.sources.iter().any(|r| r.has_older),
+            sources,
+        }
+    }
+}
