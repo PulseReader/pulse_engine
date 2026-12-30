@@ -1,6 +1,16 @@
-# pulse_engine
+<p align="center">
+  <img src="docs/logo.svg" alt="PulseReader logo" width="96">
+</p>
 
-Loads, searches and follows logs away from whatever shows them. A desktop window, a terminal UI and an MCP server all drive it the same way: send a `Command`, read `Update`s.
+<h1 align="center">pulse_engine</h1>
+
+<p align="center">Loads, searches and follows logs away from whatever shows them.</p>
+
+A desktop window, a terminal UI and an MCP server all drive it the same way: send a `Command`, read `Update`s.
+
+| [The window](https://github.com/PulseReader/pulse_app) | [The terminal](https://github.com/PulseReader/pulse_tui) |
+| --- | --- |
+| <img src="https://raw.githubusercontent.com/PulseReader/pulse_app/main/docs/viewer.png" alt="The PulseReader app's log viewer"> | <img src="https://raw.githubusercontent.com/PulseReader/pulse_tui/main/docs/tui.png" alt="pulse-tui in a terminal"> |
 
 ```toml
 [dependencies]
