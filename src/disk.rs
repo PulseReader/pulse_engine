@@ -1,8 +1,8 @@
 use std::{
-    fs::{self, File, OpenOptions},
-    io,
-    os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt},
-    path::Path,
+    fs::{self, DirBuilder, File, OpenOptions, Permissions},
+    io::{self, ErrorKind},
+    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -12,29 +12,61 @@ use std::{
 const PAGE: usize = 16_384;
 const PAGES: usize = 4;
 
+const TRIES: u32 = 64;
+
 pub(crate) fn scratch() -> io::Result<File> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    scratch_in(
-        &std::env::temp_dir().join("PulseReader"),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-    )
+    let folder = folder_in(&std::env::temp_dir(), unsafe { libc::geteuid() })?;
+    scratch_in(&folder, || NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
-fn scratch_in(folder: &Path, number: u64) -> io::Result<File> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(folder)?;
-    let path = folder.join(format!("lines-{}-{number}", std::process::id()));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&path)?;
-    fs::remove_file(&path)?;
-    Ok(file)
+fn folder_in(temp: &Path, user: u32) -> io::Result<PathBuf> {
+    DirBuilder::new().recursive(true).mode(0o700).create(temp)?;
+    let found = fs::metadata(temp)?;
+    let private = found.uid() == user && found.mode() & 0o022 == 0;
+    let first = if private {
+        "PulseReader".to_string()
+    } else {
+        format!("PulseReader-{user}")
+    };
+    for n in 0..TRIES {
+        let name = match n {
+            0 => first.clone(),
+            n => format!("{first}-{n}"),
+        };
+        let folder = temp.join(name);
+        match DirBuilder::new().mode(0o700).create(&folder) {
+            Ok(()) => return Ok(folder),
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+            Err(_) => {}
+        }
+        let held = fs::symlink_metadata(&folder)?;
+        if held.is_dir() && held.uid() == user {
+            fs::set_permissions(&folder, Permissions::from_mode(0o700))?;
+            return Ok(folder);
+        }
+    }
+    Err(ErrorKind::PermissionDenied.into())
+}
+
+fn scratch_in(folder: &Path, mut number: impl FnMut() -> u64) -> io::Result<File> {
+    loop {
+        let path = folder.join(format!("lines-{}-{}", std::process::id(), number()));
+        let made = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path);
+        match made {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            made => {
+                let file = made?;
+                fs::remove_file(&path)?;
+                return Ok(file);
+            }
+        }
+    }
 }
 
 pub(crate) trait Fixed: Copy + Default {
@@ -238,5 +270,35 @@ mod tests {
         }
         assert_eq!(column.get(PAGE), PAGE as u32 + 7);
         assert_eq!(column.get(0), 7);
+    }
+
+    #[test]
+    fn each_user_of_a_shared_temporary_folder_gets_their_own() {
+        let user = unsafe { libc::geteuid() };
+        let temp = std::env::temp_dir().join(format!("pulse_engine-temp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(&temp).unwrap();
+        let open_to = |mode| fs::set_permissions(&temp, Permissions::from_mode(mode)).unwrap();
+
+        open_to(0o700);
+        assert_eq!(folder_in(&temp, user).unwrap(), temp.join("PulseReader"));
+
+        open_to(0o1777);
+        let own = temp.join(format!("PulseReader-{user}"));
+        assert_eq!(folder_in(&temp, user).unwrap(), own);
+        assert_eq!(fs::metadata(&own).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(folder_in(&temp, user).unwrap(), own);
+
+        fs::remove_dir(&own).unwrap();
+        std::os::unix::fs::symlink(temp.join("PulseReader"), &own).unwrap();
+        let next = temp.join(format!("PulseReader-{user}-1"));
+        assert_eq!(folder_in(&temp, user).unwrap(), next);
+
+        let planted = next.join(format!("lines-{}-0", std::process::id()));
+        std::os::unix::fs::symlink(temp.join("victim"), &planted).unwrap();
+        let mut numbers = 0..;
+        assert!(scratch_in(&next, || numbers.next().unwrap()).is_ok());
+        assert!(!temp.join("victim").exists());
+        fs::remove_dir_all(&temp).unwrap();
     }
 }

@@ -1,12 +1,43 @@
-use std::{collections::HashMap, fs::File, io, os::unix::fs::FileExt, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io,
+    os::unix::fs::FileExt,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
-use pulse_core::{FileId, Line, LineId, Millis, Problem, ProblemKind, Severity, SourceId};
+use pulse_core::{
+    Asked, ERROR_SEVERITY, Fields, FieldsBuilder, FileId, LevelSet, Line, LineId, Matcher,
+    Matching, Millis, Piece, Problem, ProblemKind, Severity, SourceId, Term, judge_lines,
+};
+use rayon::prelude::*;
 
-use crate::disk::{self, Fixed, Recent, scratch};
+use crate::{
+    blocks::{Block, BlockLines, Cache, FIRST_LOOK, KEPT},
+    disk::{self, Fixed, Recent, scratch},
+};
 
-const CHUNK: usize = 256 * 1024;
+const CHUNK: usize = 64 * 1024;
+const WINDOWS: usize = 48;
 const SAME: u32 = u32::MAX;
+const IN_RAW: u32 = 1 << 31;
 const CHUNK_LINES: usize = 4_096;
+const IN_BLOCK: u64 = 1 << 63;
+const NOWHERE: u32 = u32::MAX;
+const SLICE: usize = 128;
+const FETCHED_KEPT: usize = 8_192;
+const LISTED: u16 = ERROR_SEVERITY - 10;
+const REBUILT: usize = 2;
+const SPARE: u64 = if cfg!(test) {
+    64 * 1024
+} else {
+    64 * 1024 * 1024
+};
+pub(crate) const GONE: &str = "This line is no longer in the file.";
+
+fn in_block(block: u32, index: u32) -> u64 {
+    IN_BLOCK | (u64::from(block) << 32) | u64::from(index)
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Entry {
@@ -76,32 +107,52 @@ impl Entry {
     pub fn severity(self) -> usize {
         usize::from(self.severity)
     }
+
+    pub fn block(self) -> Option<(u32, u32)> {
+        (self.at & IN_BLOCK != 0).then_some((((self.at & !IN_BLOCK) >> 32) as u32, self.at as u32))
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct Cursor {
-    bytes: Vec<u8>,
-    start: u64,
+    held: Vec<(u64, Vec<u8>)>,
     chunk: Option<(usize, Arc<Vec<Entry>>)>,
+    block: Option<(u32, BlockLines)>,
 }
 
 impl Cursor {
     fn get(&mut self, file: &File, at: u64, length: usize) -> &[u8] {
-        let held = self.start + self.bytes.len() as u64;
-        if at < self.start || at + length as u64 > held {
-            self.bytes.resize(length.max(CHUNK), 0);
-            let mut read = 0;
-            while read < self.bytes.len() {
-                match file.read_at(&mut self.bytes[read..], at + read as u64) {
-                    Ok(0) | Err(_) => break,
-                    Ok(more) => read += more,
+        let end = at + length as u64;
+        let found = self
+            .held
+            .iter()
+            .position(|(start, bytes)| at >= *start && end <= start + bytes.len() as u64);
+        match found {
+            Some(found) => self.held[..=found].rotate_right(1),
+            None => {
+                let mut bytes = match self.held.len() {
+                    WINDOWS.. => self.held.pop().map(|held| held.1).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                bytes.resize(length.max(CHUNK), 0);
+                let mut read = 0;
+                while read < bytes.len() {
+                    match file.read_at(&mut bytes[read..], at + read as u64) {
+                        Ok(0) | Err(_) => break,
+                        Ok(more) => read += more,
+                    }
                 }
+                bytes.truncate(read);
+                self.held.insert(0, (at, bytes));
             }
-            self.bytes.truncate(read);
-            self.start = at;
         }
-        let from = (at - self.start) as usize;
-        self.bytes.get(from..from + length).unwrap_or_default()
+        self.held
+            .first()
+            .and_then(|(start, bytes)| {
+                let from = (at - start) as usize;
+                bytes.get(from..from + length)
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -129,6 +180,14 @@ fn sized<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
     text(bytes, length)
 }
 
+fn value<'a>(bytes: &mut &'a [u8], length: u32, raw: &'a str) -> Option<&'a str> {
+    if length & IN_RAW == 0 {
+        return text(bytes, length);
+    }
+    let at = number(bytes)? as usize;
+    raw.get(at..at + (length & !IN_RAW) as usize)
+}
+
 fn decode(mut bytes: &[u8]) -> Option<Record<'_>> {
     let bytes = &mut bytes;
     let raw = sized(bytes)?;
@@ -136,12 +195,14 @@ fn decode(mut bytes: &[u8]) -> Option<Record<'_>> {
     let message = if length == SAME {
         raw
     } else {
-        text(bytes, length)?
+        value(bytes, length, raw)?
     };
     let count = number(bytes)?;
     let mut fields = Vec::with_capacity(count as usize);
     for _ in 0..count {
-        fields.push((sized(bytes)?, sized(bytes)?));
+        let name = sized(bytes)?;
+        let length = number(bytes)?;
+        fields.push((name, value(bytes, length, raw)?));
     }
     Some(Record {
         message,
@@ -155,17 +216,28 @@ fn put(into: &mut Vec<u8>, text: &str) {
     into.extend_from_slice(text.as_bytes());
 }
 
+fn put_value(into: &mut Vec<u8>, raw: &str, value: &str, at: Option<usize>) {
+    match at.filter(|at| raw.get(*at..at + value.len()) == Some(value)) {
+        Some(at) => {
+            into.extend_from_slice(&(value.len() as u32 | IN_RAW).to_le_bytes());
+            into.extend_from_slice(&(at as u32).to_le_bytes());
+        }
+        None => put(into, value),
+    }
+}
+
 fn encode(into: &mut Vec<u8>, line: &Line) {
     put(into, &line.raw);
     if line.message == line.raw {
         into.extend_from_slice(&SAME.to_le_bytes());
     } else {
-        put(into, &line.message);
+        let at = line.raw.find(&*line.message);
+        put_value(into, &line.raw, &line.message, at);
     }
     into.extend_from_slice(&(line.fields.len() as u32).to_le_bytes());
-    for (name, value) in &line.fields {
+    for (name, value, at) in line.fields.placed() {
         put(into, name);
-        put(into, value);
+        put_value(into, &line.raw, value, at);
     }
 }
 
@@ -175,6 +247,146 @@ fn no_room(error: &io::Error) -> Problem {
         format!("New lines can’t be kept: {error}."),
         "Free some space in the temporary folder, then open the source again.",
     )
+}
+
+#[derive(Default)]
+pub(crate) struct Packed {
+    bytes: Vec<u8>,
+    entries: Vec<Entry>,
+    severities: Vec<Severity>,
+    names: Vec<Arc<str>>,
+    blocks: Vec<(Arc<Block>, Option<BlockLines>)>,
+    weight: usize,
+}
+
+fn place(severities: &mut Vec<Severity>, severity: &Severity) -> u16 {
+    let found = severities.iter().position(|held| held == severity);
+    let at = found.unwrap_or_else(|| {
+        severities.push(severity.clone());
+        severities.len() - 1
+    });
+    u16::try_from(at + 1).unwrap_or(0)
+}
+
+impl Packed {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn size(&self) -> usize {
+        self.bytes.len() + self.weight
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn indexed(block: Arc<Block>, lines: BlockLines) -> Self {
+        let mut packed = Self {
+            weight: block.len() as usize,
+            ..Self::default()
+        };
+        packed.entries.reserve(lines.len());
+        for (index, line) in lines.iter().enumerate() {
+            let severity = match &line.severity {
+                Some(severity) => place(&mut packed.severities, severity),
+                None => 0,
+            };
+            for (name, _) in &line.fields {
+                packed.note(name);
+            }
+            packed.entries.push(Entry {
+                id: line.id,
+                at: in_block(0, index as u32),
+                length: 0,
+                severity,
+                fits: line.fits,
+            });
+        }
+        packed.blocks.push((block, Some(lines)));
+        packed
+    }
+
+    pub fn first(&self) -> Option<LineId> {
+        self.entries.iter().map(|entry| entry.id).min()
+    }
+
+    pub fn names(&self) -> &[Arc<str>] {
+        &self.names
+    }
+
+    fn note(&mut self, name: &Arc<str>) {
+        if !self.names.contains(name) {
+            self.names.push(name.clone());
+        }
+    }
+
+    fn push(&mut self, line: &Line) {
+        let start = self.bytes.len();
+        encode(&mut self.bytes, line);
+        let severity = match &line.severity {
+            Some(severity) => place(&mut self.severities, severity),
+            None => 0,
+        };
+        for (name, _) in &line.fields {
+            self.note(name);
+        }
+        self.entries.push(Entry {
+            id: line.id,
+            at: start as u64,
+            length: (self.bytes.len() - start) as u32,
+            severity,
+            fits: line.fits,
+        });
+    }
+
+    pub fn append(&mut self, other: Packed) {
+        if self.is_empty() {
+            *self = other;
+            return;
+        }
+        let base = self.bytes.len() as u64;
+        let blocks = self.blocks.len() as u32;
+        let numbers: Vec<u16> = other
+            .severities
+            .iter()
+            .map(|severity| place(&mut self.severities, severity))
+            .collect();
+        self.bytes.extend_from_slice(&other.bytes);
+        self.entries
+            .extend(other.entries.into_iter().map(|mut entry| {
+                entry.at = match entry.block() {
+                    Some((block, index)) => in_block(block + blocks, index),
+                    None => entry.at + base,
+                };
+                entry.severity = entry.severity().checked_sub(1).map_or(0, |at| numbers[at]);
+                entry
+            }));
+        for name in &other.names {
+            self.note(name);
+        }
+        self.blocks.extend(other.blocks);
+        let older = self.blocks.len().saturating_sub(KEPT);
+        for (_, lines) in self.blocks.iter_mut().take(older) {
+            *lines = None;
+        }
+        self.weight += other.weight;
+    }
+
+    pub fn retain(&mut self, keep: impl Fn(LineId) -> bool) {
+        self.entries.retain(|entry| keep(entry.id));
+    }
+}
+
+impl From<Vec<Arc<Line>>> for Packed {
+    fn from(lines: Vec<Arc<Line>>) -> Self {
+        let mut packed = Self::default();
+        packed.entries.reserve(lines.len());
+        for line in &lines {
+            packed.push(line);
+        }
+        packed
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -217,14 +429,211 @@ fn tallied(entries: &[Entry]) -> Arc<[Held]> {
     tallies.into()
 }
 
+#[derive(Debug)]
+pub(crate) struct Part {
+    block: u32,
+    first: LineId,
+    last: LineId,
+    count: usize,
+    from: u32,
+}
+
+fn rebuildable(entries: &[Entry], parts: &[Part]) -> bool {
+    if entries
+        .iter()
+        .any(|entry| entry.block().is_some_and(|(_, index)| index == NOWHERE))
+    {
+        return true;
+    }
+    if parts.len() > REBUILT {
+        return false;
+    }
+    let mut wanted = parts.iter().flat_map(|part| {
+        (0..part.count as u32).map(|line| (part.block, part.from.wrapping_add(line)))
+    });
+    entries.iter().all(|entry| entry.block() == wanted.next())
+}
+
+pub(crate) enum Span<'a> {
+    Straight {
+        start: usize,
+        count: usize,
+        parts: &'a [Part],
+    },
+    Written {
+        start: usize,
+        entries: Arc<Vec<Entry>>,
+    },
+}
+
+impl Span<'_> {
+    pub fn start(&self) -> usize {
+        match self {
+            Self::Straight { start, .. } | Self::Written { start, .. } => *start,
+        }
+    }
+
+    pub fn end(&self) -> usize {
+        match self {
+            Self::Straight { start, count, .. } => start + count,
+            Self::Written { start, entries } => start + entries.len(),
+        }
+    }
+
+    pub fn blocks(&self, reads: bool, hidden: &HashSet<FileId>) -> Vec<u32> {
+        match self {
+            Self::Straight { parts, .. } => parts
+                .iter()
+                .filter(|part| !hidden.contains(&part.first.file_id()))
+                .map(|part| part.block)
+                .collect(),
+            Self::Written { entries, .. } if reads => {
+                let mut blocks: Vec<u32> = Vec::new();
+                for entry in entries.iter() {
+                    if let Some((block, index)) = entry.block()
+                        && index != NOWHERE
+                        && blocks.last() != Some(&block)
+                        && !hidden.contains(&entry.id.file_id())
+                    {
+                        blocks.push(block);
+                    }
+                }
+                blocks
+            }
+            Self::Written { .. } => Vec::new(),
+        }
+    }
+
+    pub fn marked(
+        &self,
+        marks: &HashMap<u32, Arc<Vec<u16>>>,
+        hidden: &HashSet<FileId>,
+    ) -> Option<Vec<u16>> {
+        let Self::Straight { count, parts, .. } = self else {
+            return None;
+        };
+        let mut found = Vec::with_capacity(*count);
+        for part in parts.iter() {
+            if hidden.contains(&part.first.file_id()) {
+                found.resize(found.len() + part.count, 0);
+                continue;
+            }
+            let from = part.from as usize;
+            let lines = marks.get(&part.block)?;
+            found.extend_from_slice(lines.get(from..from.checked_add(part.count)?)?);
+        }
+        Some(found)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Listed {
+    pub position: u32,
+    pub severity: u16,
+    block: u32,
+    at: Millis,
+    offset: u64,
+}
+
+#[derive(Debug)]
+struct Indexed {
+    parts: Vec<Part>,
+    listed: Vec<Listed>,
+    slices: Vec<Held>,
+}
+
 #[derive(Clone, Debug)]
 struct Sealed {
     first: LineId,
+    end: LineId,
     last: Millis,
     start: usize,
     count: usize,
     at: u64,
     held: Arc<[Held]>,
+    indexed: Option<Arc<Indexed>>,
+}
+
+const QUERIES_KEPT: usize = 3;
+
+type Fetched = HashMap<(u32, u64), Arc<Line>>;
+
+fn found(lines: &[Arc<Line>], listed: &Listed) -> Option<Arc<Line>> {
+    let id = (listed.at, listed.offset);
+    let at = lines
+        .binary_search_by_key(&id, |line| (line.id.at, line.id.offset))
+        .ok()?;
+    lines.get(at).cloned()
+}
+
+type Answered = (Asked, HashMap<u32, Arc<Vec<u16>>>);
+
+#[derive(Default)]
+struct Answers(Vec<Answered>);
+
+impl Answers {
+    fn get(&self, query: &Asked, number: u32) -> Option<Arc<Vec<u16>>> {
+        let held = self.0.iter().find(|held| held.0 == *query)?;
+        held.1.get(&number).cloned()
+    }
+
+    fn put(&mut self, query: &Asked, number: u32, marks: Arc<Vec<u16>>) {
+        match self.0.iter_mut().find(|held| held.0 == *query) {
+            Some(held) => {
+                held.1.insert(number, marks);
+            }
+            None => {
+                if self.0.len() >= QUERIES_KEPT {
+                    self.0.remove(0);
+                }
+                self.0
+                    .push((query.clone(), HashMap::from([(number, marks)])));
+            }
+        }
+    }
+}
+
+pub(crate) struct Sketch<'a> {
+    pub block: Option<u32>,
+    pub count: usize,
+    pub first: LineId,
+    pub last: LineId,
+    pub held: &'a [Held],
+    pub listed: &'a [Listed],
+}
+
+fn spread(held: Held, together: &impl Fn(Millis, Millis) -> bool, with: &mut impl FnMut(Held)) {
+    if together(held.first, held.last) {
+        with(held);
+        return;
+    }
+    if held.lines <= 1 {
+        with(Held {
+            last: held.first,
+            ..held
+        });
+        return;
+    }
+    let middle = held.first + (held.last - held.first) / 2;
+    let early = held.lines / 2;
+    spread(
+        Held {
+            lines: early,
+            last: middle,
+            ..held
+        },
+        together,
+        with,
+    );
+    spread(
+        Held {
+            lines: held.lines - early,
+            first: middle + 1,
+            ..held
+        },
+        together,
+        with,
+    );
 }
 
 #[derive(Default)]
@@ -238,6 +647,13 @@ pub(crate) struct Store {
     index: Option<Arc<File>>,
     index_end: u64,
     recent: Recent<Entry>,
+    blocks: Arc<Vec<Option<Arc<Block>>>>,
+    cache: Arc<Cache>,
+    listed: Arc<Vec<u16>>,
+    made: u64,
+    fields: Arc<Mutex<Option<Fields>>>,
+    answers: Arc<Mutex<Answers>>,
+    fetched: Arc<Mutex<Fetched>>,
 }
 
 impl Clone for Store {
@@ -252,6 +668,13 @@ impl Clone for Store {
             index: self.index.clone(),
             index_end: self.index_end,
             recent: Recent::default(),
+            blocks: self.blocks.clone(),
+            cache: self.cache.clone(),
+            listed: self.listed.clone(),
+            made: self.made,
+            fields: self.fields.clone(),
+            answers: self.answers.clone(),
+            fetched: self.fetched.clone(),
         }
     }
 }
@@ -290,7 +713,196 @@ impl Store {
         self.sealed_len() + self.tail.len()
     }
 
+    fn parsed(&self, block: u32) -> Option<BlockLines> {
+        if let Some(lines) = self.cache.get(block) {
+            return Some(lines);
+        }
+        let held = self.blocks.get(block as usize)?.as_ref()?;
+        let lines = Arc::new(held.read()?);
+        self.cache.put(block, lines.clone());
+        Some(lines)
+    }
+
+    fn rebuild(&self, parts: &[Part]) -> Vec<Entry> {
+        let mut entries = Vec::with_capacity(parts.iter().map(|part| part.count).sum());
+        for part in parts {
+            let before = entries.len();
+            if let Some(lines) = self.parsed(part.block) {
+                let start = lines.partition_point(|line| line.id < part.first);
+                for (index, line) in lines.iter().enumerate().skip(start) {
+                    if line.id > part.last {
+                        break;
+                    }
+                    let severity = line.severity.as_ref();
+                    entries.push(Entry {
+                        id: line.id,
+                        at: in_block(part.block, index as u32),
+                        length: 0,
+                        severity: severity.and_then(|s| self.numbers.get(s)).map_or(0, |n| *n),
+                        fits: line.fits,
+                    });
+                }
+            }
+            if entries.len() - before != part.count {
+                entries.truncate(before);
+                entries.extend((0..part.count as u64).map(|line| Entry {
+                    id: LineId {
+                        offset: part.first.offset + line,
+                        ..part.first
+                    },
+                    at: in_block(part.block, NOWHERE),
+                    length: 0,
+                    severity: 0,
+                    fits: false,
+                }));
+            }
+        }
+        if parts.len() > 1 {
+            entries.sort_by_key(|entry| entry.id);
+        }
+        entries
+    }
+
+    pub fn matching(
+        &self,
+        terms: &[Term],
+        from: usize,
+        stale: &dyn Fn() -> bool,
+    ) -> Option<HashMap<u32, Matching>> {
+        let mut wanted: Vec<u32> = self
+            .sealed
+            .iter()
+            .filter(|chunk| chunk.start + chunk.count > from)
+            .filter_map(|chunk| self.whole(chunk))
+            .filter(|number| !self.is_served(*number))
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        if wanted.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = terms.iter().map(|term| term.field.as_str()).collect();
+        let mut held = self.fields.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.is_none() {
+            *held = Fields::new().ok();
+        }
+        let fields = held.as_mut()?;
+        for blocks in fields
+            .missing(&wanted, &names)
+            .chunks(rayon::current_num_threads())
+        {
+            if stale() {
+                return None;
+            }
+            let read: Vec<(u32, BlockLines)> = blocks
+                .par_iter()
+                .filter_map(|number| {
+                    let lines = match self.cache.get(*number) {
+                        Some(lines) => lines,
+                        None => Arc::new(self.block(*number)?.read()?),
+                    };
+                    Some((*number, lines))
+                })
+                .collect();
+            if read.len() != blocks.len() {
+                return None;
+            }
+            let severity = |line: &Line| {
+                let severity = line.severity.as_ref();
+                severity
+                    .and_then(|severity| self.numbers.get(severity))
+                    .map_or(0, |number| *number)
+            };
+            fields.add(&read, &names, severity).ok()?;
+        }
+        fields.matching(terms).ok()
+    }
+
+    pub fn is_straight(&self, at: usize) -> bool {
+        at < self.sealed_len() && self.sealed[self.chunk_of(at)].at & IN_BLOCK != 0
+    }
+
+    pub fn span(&self, at: usize) -> Option<Span<'_>> {
+        if at >= self.len() {
+            return None;
+        }
+        let sealed = self.sealed_len();
+        if at >= sealed {
+            return Some(Span::Written {
+                start: sealed,
+                entries: self.tail.clone(),
+            });
+        }
+        let chunk = &self.sealed[self.chunk_of(at)];
+        Some(match &chunk.indexed {
+            Some(indexed) if chunk.at & IN_BLOCK != 0 => Span::Straight {
+                start: chunk.start,
+                count: chunk.count,
+                parts: &indexed.parts,
+            },
+            _ => Span::Written {
+                start: chunk.start,
+                entries: self.load(chunk),
+            },
+        })
+    }
+
+    pub fn entries_of(&self, span: &Span) -> Arc<Vec<Entry>> {
+        match span {
+            Span::Straight { parts, .. } => Arc::new(self.rebuild(parts)),
+            Span::Written { entries, .. } => entries.clone(),
+        }
+    }
+
+    pub fn block_marks(&self, number: u32, query: &Asked) -> Option<Arc<Vec<u16>>> {
+        if let Some(marks) = self.answers().get(query, number) {
+            return Some(marks);
+        }
+        let block = self.block(number)?;
+        let lines = match self.cache.get(number) {
+            Some(lines) => lines,
+            None => Arc::new(block.read()?),
+        };
+        let matcher = Matcher::new(&query.filter, |name| {
+            query.fields.iter().any(|field| field == name)
+        });
+        let marks = Arc::new(judge_lines(&matcher, &query.levels, &lines));
+        self.answers().put(query, number, marks.clone());
+        Some(marks)
+    }
+
+    fn whole(&self, chunk: &Sealed) -> Option<u32> {
+        match chunk.indexed.as_ref()?.parts.as_slice() {
+            [part] => self
+                .block(part.block)
+                .filter(|block| block.at.count == part.count && part.count == chunk.count)
+                .map(|_| part.block),
+            _ => None,
+        }
+    }
+
+    pub fn sketch(&self, at: usize) -> Option<Sketch<'_>> {
+        if at >= self.sealed_len() {
+            return None;
+        }
+        let chunk = &self.sealed[self.chunk_of(at)];
+        let indexed = chunk.indexed.as_ref()?;
+        (chunk.start == at).then(|| Sketch {
+            block: self.whole(chunk),
+            count: chunk.count,
+            first: chunk.first,
+            last: chunk.end,
+            held: &chunk.held,
+            listed: &indexed.listed,
+        })
+    }
+
     fn read(&self, chunk: &Sealed) -> Vec<Entry> {
+        if let Some(indexed) = &chunk.indexed
+            && chunk.at & IN_BLOCK != 0
+        {
+            return self.rebuild(&indexed.parts);
+        }
         match &self.index {
             Some(index) => disk::read(index, chunk.at, chunk.count),
             None => vec![Entry::default(); chunk.count],
@@ -301,11 +913,155 @@ impl Store {
         self.recent.get(chunk.at, || self.read(chunk))
     }
 
+    pub fn is_served(&self, number: u32) -> bool {
+        self.block(number)
+            .is_some_and(|block| block.origin.server.is_some())
+    }
+
+    fn served(&self, chunk: &Sealed) -> bool {
+        chunk
+            .indexed
+            .as_ref()
+            .is_some_and(|indexed| indexed.parts.iter().any(|part| self.is_served(part.block)))
+    }
+
+    pub fn answer(
+        &self,
+        number: u32,
+        query: &Asked,
+        stale: &dyn Fn() -> bool,
+    ) -> Option<Arc<Vec<u16>>> {
+        let block = self.block(number)?;
+        let server = block.origin.server.as_ref()?;
+        if let Some(marks) = self.answers().get(query, number) {
+            return Some(marks);
+        }
+        let marks = server.marks(query, block.piece, stale)?;
+        let numbers: HashMap<usize, u32> = (0..)
+            .zip(self.blocks.iter())
+            .filter_map(|(number, held)| {
+                let held = held.as_ref()?;
+                Arc::ptr_eq(&held.origin, &block.origin).then_some((held.piece, number))
+            })
+            .collect();
+        let mut answers = self.answers();
+        for (piece, marks) in marks {
+            if let Some(number) = numbers.get(&piece) {
+                answers.put(query, *number, Arc::new(marks));
+            }
+        }
+        answers.get(query, number)
+    }
+
+    fn answers(&self) -> MutexGuard<'_, Answers> {
+        self.answers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn add_served(
+        &mut self,
+        block: Arc<Block>,
+        piece: &Piece,
+    ) -> Result<Option<usize>, Problem> {
+        let count = block.at.count;
+        if count == 0 {
+            return Ok(None);
+        }
+        let (source, file) = (block.source, block.origin.number);
+        let id = |(at, offset)| LineId {
+            at,
+            source,
+            file,
+            offset,
+        };
+        let (first, last) = (id(piece.first), id(piece.last));
+        if self.last().is_some_and(|held| held >= first) {
+            let Some(lines) = block.read() else {
+                return Err(Problem::new(
+                    ProblemKind::Unreadable,
+                    "Part of the log couldn’t be read from the server.",
+                    "Open the source again.",
+                ));
+            };
+            return self.add(Packed::indexed(block, Arc::new(lines)));
+        }
+        if !self.tail.is_empty() {
+            let held = self.tail.to_vec();
+            let pieces = self.seal(&held)?;
+            let from = self.sealed.len();
+            Arc::make_mut(&mut self.sealed).extend(pieces);
+            self.renumber(from);
+            self.tail = Arc::default();
+        }
+        let numbers: Vec<u16> = piece
+            .severities
+            .iter()
+            .map(|severity| self.number(Some(severity)))
+            .collect();
+        let mapped = |severity: u16| {
+            usize::from(severity)
+                .checked_sub(1)
+                .and_then(|at| numbers.get(at).copied())
+                .unwrap_or(0)
+        };
+        let held: Vec<Held> = piece
+            .held
+            .iter()
+            .map(|tally| Held {
+                file: first.file_id(),
+                severity: usize::from(mapped(tally.severity)),
+                lines: tally.lines as usize,
+                first: tally.first,
+                last: tally.last,
+            })
+            .collect();
+        let number = self.blocks.len() as u32;
+        let listed = piece
+            .listed
+            .iter()
+            .filter(|line| (line.position as usize) < count)
+            .map(|line| Listed {
+                position: line.position,
+                severity: mapped(line.severity),
+                block: number,
+                at: line.at,
+                offset: line.offset,
+            })
+            .collect();
+        Arc::make_mut(&mut self.blocks).push(Some(block));
+        self.made += 1;
+        let from = self.sealed.len();
+        Arc::make_mut(&mut self.sealed).push(Sealed {
+            first,
+            end: last,
+            last: last.at,
+            start: 0,
+            count,
+            at: IN_BLOCK | self.made,
+            indexed: Some(Arc::new(Indexed {
+                parts: vec![Part {
+                    block: number,
+                    first,
+                    last,
+                    count,
+                    from: 0,
+                }],
+                listed,
+                slices: held.clone(),
+            })),
+            held: held.into(),
+        });
+        self.renumber(from);
+        Ok(Some(self.sealed[from].start))
+    }
+
     fn refill(&mut self) {
         while self.tail.len() < CHUNK_LINES {
             let Some(last) = self.sealed.last() else {
                 break;
             };
+            if self.served(last) {
+                break;
+            }
             let mut held = self.read(last);
             held.extend_from_slice(&self.tail);
             self.tail = Arc::new(held);
@@ -355,6 +1111,10 @@ impl Store {
         for chunk in self.sealed.iter() {
             if together(chunk.first.at, chunk.last) {
                 chunk.held.iter().for_each(|held| with(*held));
+            } else if let Some(indexed) = &chunk.indexed {
+                for held in &indexed.slices {
+                    spread(*held, &together, &mut with);
+                }
             } else {
                 let entries = self.read(chunk);
                 entries.into_iter().for_each(|entry| with(entry.into()));
@@ -364,15 +1124,149 @@ impl Store {
     }
 
     pub fn id(&self, at: usize) -> LineId {
+        if let Some(listed) = self.listed_at(at)
+            && let Some(block) = self.block(listed.block)
+        {
+            return LineId {
+                at: listed.at,
+                source: block.source,
+                file: block.origin.number,
+                offset: listed.offset,
+            };
+        }
         self.entry(at).id
     }
 
+    fn block(&self, number: u32) -> Option<&Arc<Block>> {
+        self.blocks.get(number as usize)?.as_ref()
+    }
+
+    fn listed_at(&self, at: usize) -> Option<&Listed> {
+        if at >= self.sealed_len() {
+            return None;
+        }
+        let chunk = &self.sealed[self.chunk_of(at)];
+        let listed = &chunk.indexed.as_ref()?.listed;
+        let within = (at - chunk.start) as u32;
+        let found = listed.binary_search_by_key(&within, |l| l.position).ok()?;
+        listed.get(found)
+    }
+
+    fn listed_line(&self, at: usize) -> Option<Arc<Line>> {
+        let listed = self.listed_at(at)?;
+        let held = self.block(listed.block)?;
+        if let Some(lines) = self.cache.get(listed.block) {
+            return found(&lines, listed);
+        }
+        if let Some(line) = self.fetched().get(&(listed.block, listed.offset)) {
+            return Some(line.clone());
+        }
+        held.line(listed.at, listed.offset, self.listed_severity(listed))
+    }
+
+    fn listed_severity(&self, listed: &Listed) -> Option<Severity> {
+        usize::from(listed.severity)
+            .checked_sub(1)
+            .and_then(|number| self.severities.get(number))
+            .cloned()
+    }
+
+    fn fetched(&self) -> MutexGuard<'_, Fetched> {
+        self.fetched.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn prepare(&self, positions: impl IntoIterator<Item = usize>) {
+        let mut whole = HashSet::new();
+        let mut alone = Vec::new();
+        for at in positions {
+            if at >= self.sealed_len() {
+                continue;
+            }
+            let chunk = &self.sealed[self.chunk_of(at)];
+            if !self.served(chunk) {
+                continue;
+            }
+            match self.listed_at(at) {
+                Some(listed) => alone.push(*listed),
+                None => {
+                    if let Some(indexed) = &chunk.indexed {
+                        whole.extend(indexed.parts.iter().map(|part| part.block));
+                    }
+                }
+            }
+        }
+        let mut wanted: HashMap<u32, Vec<Listed>> = HashMap::new();
+        {
+            let fetched = self.fetched();
+            for listed in alone {
+                if !fetched.contains_key(&(listed.block, listed.offset)) {
+                    wanted.entry(listed.block).or_default().push(listed);
+                }
+            }
+        }
+        let mut ready = Vec::new();
+        let mut sparse: Vec<(&Arc<Block>, Vec<Listed>)> = Vec::new();
+        for (number, listed) in wanted {
+            let Some(block) = self.block(number) else {
+                continue;
+            };
+            let dense = listed.len() as u64 * FIRST_LOOK > block.len();
+            if dense || whole.contains(&number) || self.cache.get(number).is_some() {
+                if let Some(lines) = self.parsed(number) {
+                    ready.extend(listed.iter().filter_map(|listed| {
+                        Some(((number, listed.offset), found(&lines, listed)?))
+                    }));
+                }
+            } else {
+                sparse.push((block, listed));
+            }
+        }
+        while let Some(origin) = sparse.first().map(|(block, _)| block.origin.clone()) {
+            let (same, others): (Vec<_>, Vec<_>) = sparse
+                .into_iter()
+                .partition(|(block, _)| Arc::ptr_eq(&block.origin, &origin));
+            sparse = others;
+            let lines: Vec<(&Arc<Block>, Listed)> = same
+                .into_iter()
+                .flat_map(|(block, listed)| listed.into_iter().map(move |listed| (block, listed)))
+                .collect();
+            let mut reads: Vec<(u64, Vec<u8>)> = lines
+                .iter()
+                .map(|(block, listed)| (listed.offset, block.start_of(listed.offset)))
+                .collect();
+            if origin.bytes.read_many(&mut reads).is_err() {
+                continue;
+            }
+            ready.extend(
+                lines
+                    .iter()
+                    .zip(&reads)
+                    .filter_map(|((block, listed), (_, bytes))| {
+                        let severity = self.listed_severity(listed);
+                        let line = block.parse_start(listed.at, listed.offset, severity, bytes)?;
+                        Some(((listed.block, listed.offset), line))
+                    }),
+            );
+        }
+        let mut fetched = self.fetched();
+        if fetched.len() + ready.len() > FETCHED_KEPT {
+            fetched.clear();
+        }
+        fetched.extend(ready);
+    }
+
     pub fn first(&self) -> Option<LineId> {
-        (self.len() > 0).then(|| self.id(0))
+        match self.sealed.first() {
+            Some(chunk) => Some(chunk.first),
+            None => self.tail.first().map(|entry| entry.id),
+        }
     }
 
     pub fn last(&self) -> Option<LineId> {
-        self.len().checked_sub(1).map(|at| self.id(at))
+        match self.tail.last() {
+            Some(entry) => Some(entry.id),
+            None => self.sealed.last().map(|chunk| chunk.end),
+        }
     }
 
     pub fn position(&self, id: LineId) -> Result<usize, usize> {
@@ -406,6 +1300,32 @@ impl Store {
     }
 
     pub fn record<'a>(&self, entry: Entry, cursor: &'a mut Cursor) -> Record<'a> {
+        if let Some((block, index)) = entry.block() {
+            if cursor.block.as_ref().is_none_or(|(held, _)| *held != block) {
+                cursor.block = self.parsed(block).map(|lines| (block, lines));
+            }
+            let line = cursor
+                .block
+                .as_ref()
+                .filter(|(held, _)| *held == block)
+                .and_then(|(_, lines)| lines.get(index as usize));
+            return match line {
+                Some(line) => Record {
+                    message: &line.message,
+                    raw: &line.raw,
+                    fields: line
+                        .fields
+                        .iter()
+                        .map(|(name, value)| (&**name, value))
+                        .collect(),
+                },
+                None => Record {
+                    message: GONE,
+                    raw: GONE,
+                    fields: Vec::new(),
+                },
+            };
+        }
         let Some(file) = &self.file else {
             return Record::default();
         };
@@ -413,7 +1333,20 @@ impl Store {
     }
 
     pub fn line(&self, at: usize, cursor: &mut Cursor) -> Arc<Line> {
+        if let Some(line) = self.listed_line(at) {
+            return line;
+        }
         let entry = self.entry_with(at, cursor);
+        if let Some((block, index)) = entry.block() {
+            if let Some(line) = self.alone(at, entry, block, index) {
+                return line;
+            }
+            if let Some(lines) = self.parsed(block)
+                && let Some(line) = lines.get(index as usize)
+            {
+                return line.clone();
+            }
+        }
         let severity = self.severity(entry).cloned();
         let record = self.record(entry, cursor);
         let raw: Arc<str> = record.raw.into();
@@ -422,18 +1355,44 @@ impl Store {
         } else {
             record.message.into()
         };
+        let mut fields = FieldsBuilder::with_capacity(record.fields.len());
+        for (name, value) in &record.fields {
+            let near = (value.as_ptr() as usize).wrapping_sub(record.raw.as_ptr() as usize);
+            fields.add(&raw, Arc::from(*name), value, near);
+        }
         Arc::new(Line {
             id: entry.id,
             severity,
             message,
-            fields: record
-                .fields
-                .iter()
-                .map(|(name, value)| (Arc::from(*name), Arc::from(*value)))
-                .collect(),
+            fields: fields.build(raw.clone()),
             raw,
             fits: entry.fits,
         })
+    }
+
+    fn alone(&self, at: usize, entry: Entry, block: u32, index: u32) -> Option<Arc<Line>> {
+        if index == NOWHERE || self.is_straight(at) || self.is_served(block) {
+            return None;
+        }
+        if let Some(lines) = self.cache.get(block) {
+            return lines.get(index as usize).cloned();
+        }
+        let severity = self.severity(entry).cloned();
+        self.block(block)?
+            .line(entry.id.at, entry.id.offset, severity)
+    }
+
+    fn holds(&self, id: LineId) -> bool {
+        if self.tail.first().is_none_or(|first| id < first.id) {
+            let after = self.sealed.partition_point(|chunk| chunk.first <= id);
+            let Some(chunk) = after.checked_sub(1).map(|found| &self.sealed[found]) else {
+                return false;
+            };
+            if !chunk.held.iter().any(|held| held.file == id.file_id()) {
+                return false;
+            }
+        }
+        self.position(id).is_ok()
     }
 
     fn number(&mut self, severity: Option<&Severity>) -> u16 {
@@ -448,6 +1407,12 @@ impl Store {
         };
         Arc::make_mut(&mut self.severities).push(severity.clone());
         Arc::make_mut(&mut self.numbers).insert(severity.clone(), number);
+        if LevelSet::default()
+            .resolve(severity)
+            .is_some_and(|level| level.severity >= LISTED)
+        {
+            Arc::make_mut(&mut self.listed).push(number);
+        }
         number
     }
 
@@ -455,7 +1420,6 @@ impl Store {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let index = opened(&mut self.index)?;
         let size = if entries.len() <= CHUNK_LINES {
             entries.len()
         } else {
@@ -465,19 +1429,77 @@ impl Store {
         };
         let mut made = Vec::new();
         for piece in entries.chunks(size) {
-            let written =
-                disk::write(&index, piece, self.index_end).map_err(|error| no_room(&error))?;
+            let indexed = piece
+                .iter()
+                .all(|entry| entry.block().is_some())
+                .then(|| Arc::new(self.describe(piece)));
+            let at = match &indexed {
+                Some(indexed) if rebuildable(piece, &indexed.parts) => {
+                    self.made += 1;
+                    IN_BLOCK | self.made
+                }
+                _ => {
+                    let index = opened(&mut self.index)?;
+                    let written = disk::write(&index, piece, self.index_end)
+                        .map_err(|error| no_room(&error))?;
+                    let at = self.index_end;
+                    self.index_end += written;
+                    at
+                }
+            };
             made.push(Sealed {
                 first: piece[0].id,
+                end: piece[piece.len() - 1].id,
                 last: piece[piece.len() - 1].id.at,
-                held: tallied(piece),
                 start: 0,
                 count: piece.len(),
-                at: self.index_end,
+                at,
+                held: tallied(piece),
+                indexed,
             });
-            self.index_end += written;
         }
         Ok(made)
+    }
+
+    fn describe(&self, entries: &[Entry]) -> Indexed {
+        let mut parts: Vec<Part> = Vec::new();
+        let mut listed = Vec::new();
+        for (position, entry) in entries.iter().enumerate() {
+            let (block, index) = entry.block().unwrap_or((0, NOWHERE));
+            match parts.iter_mut().rev().find(|part| part.block == block) {
+                Some(part) => {
+                    part.last = entry.id;
+                    part.count += 1;
+                }
+                None => parts.push(Part {
+                    block,
+                    first: entry.id,
+                    last: entry.id,
+                    count: 1,
+                    from: index,
+                }),
+            }
+            if self.listed.contains(&entry.severity)
+                && entry.block().is_some_and(|(_, index)| index != NOWHERE)
+            {
+                listed.push(Listed {
+                    position: position as u32,
+                    severity: entry.severity,
+                    block,
+                    at: entry.id.at,
+                    offset: entry.id.offset,
+                });
+            }
+        }
+        listed.shrink_to_fit();
+        Indexed {
+            parts,
+            listed,
+            slices: entries
+                .chunks(SLICE)
+                .flat_map(|slice| tallied(slice).to_vec())
+                .collect(),
+        }
     }
 
     fn renumber(&mut self, from: usize) {
@@ -493,13 +1515,15 @@ impl Store {
 
     fn insert(&mut self, mut added: Vec<Entry>) -> Result<(), Problem> {
         self.refill();
-        let split = match self.tail.first() {
-            Some(boundary) if !self.sealed.is_empty() => {
-                added.partition_point(|entry| entry.id < boundary.id)
+        let split = match (self.sealed.last(), self.tail.first()) {
+            (Some(last), _) if self.served(last) => {
+                added.partition_point(|entry| entry.id <= last.end)
             }
+            (Some(_), Some(boundary)) => added.partition_point(|entry| entry.id < boundary.id),
             _ => 0,
         };
         let later = added.split_off(split);
+        let rewrites = !added.is_empty();
         while let Some(last) = added.last() {
             let found = self
                 .sealed
@@ -516,6 +1540,9 @@ impl Store {
             Arc::make_mut(&mut self.sealed).splice(found..=found, pieces);
             self.renumber(found);
             added.truncate(from);
+        }
+        if rewrites {
+            self.compact()?;
         }
         if later.is_empty() {
             return Ok(());
@@ -537,37 +1564,97 @@ impl Store {
         Ok(())
     }
 
-    pub fn add(&mut self, mut new: Vec<Arc<Line>>) -> Result<Option<usize>, Problem> {
-        new.sort_by_key(|line| line.id);
-        new.dedup_by_key(|line| line.id);
+    fn compact(&mut self) -> Result<(), Problem> {
+        let Some(old) = self.index.clone() else {
+            return Ok(());
+        };
+        let bytes = |chunk: &Sealed| (chunk.count * Entry::SIZE) as u64;
+        let written = |chunk: &&Sealed| chunk.at & IN_BLOCK == 0;
+        let kept: u64 = self.sealed.iter().filter(written).map(bytes).sum();
+        if self.index_end <= kept * 3 + SPARE {
+            return Ok(());
+        }
+        let new = Arc::new(scratch().map_err(|error| no_room(&error))?);
+        let mut buffer = Vec::new();
+        let mut moved = Vec::new();
+        let mut end = 0;
+        for chunk in self.sealed.iter().filter(written) {
+            buffer.resize(chunk.count * Entry::SIZE, 0);
+            old.read_exact_at(&mut buffer, chunk.at)
+                .and_then(|()| new.write_all_at(&buffer, end))
+                .map_err(|error| no_room(&error))?;
+            moved.push(end);
+            end += bytes(chunk);
+        }
+        for (chunk, at) in Arc::make_mut(&mut self.sealed)
+            .iter_mut()
+            .filter(|chunk| chunk.at & IN_BLOCK == 0)
+            .zip(moved)
+        {
+            chunk.at = at;
+        }
+        self.index = Some(new);
+        self.index_end = end;
+        self.recent = Recent::default();
+        Ok(())
+    }
+
+    pub fn stage(&mut self, packed: &mut Packed) -> Result<(), Problem> {
+        if packed.bytes.is_empty() {
+            return Ok(());
+        }
+        let file = opened(&mut self.file)?;
+        file.write_all_at(&packed.bytes, self.end)
+            .map_err(|error| no_room(&error))?;
+        for entry in &mut packed.entries {
+            if entry.block().is_none() {
+                entry.at += self.end;
+            }
+        }
+        self.end += packed.bytes.len() as u64;
+        packed.bytes = Vec::new();
+        Ok(())
+    }
+
+    pub fn add(&mut self, new: impl Into<Packed>) -> Result<Option<usize>, Problem> {
+        let mut packed = new.into();
+        self.stage(&mut packed)?;
+        let Packed {
+            mut entries,
+            severities,
+            blocks,
+            ..
+        } = packed;
+        entries.sort_by_key(|entry| entry.id);
+        entries.dedup_by_key(|entry| entry.id);
         if self
             .last()
-            .is_some_and(|last| new.first().is_some_and(|first| first.id <= last))
+            .is_some_and(|last| entries.first().is_some_and(|first| first.id <= last))
         {
-            new.retain(|line| self.position(line.id).is_err());
+            entries.retain(|entry| !self.holds(entry.id));
         }
-        let Some(first) = new.first().map(|line| line.id) else {
+        let Some(first) = entries.first().map(|entry| entry.id) else {
             return Ok(None);
         };
-        let file = opened(&mut self.file)?;
-        let mut bytes = Vec::new();
-        let mut added = Vec::with_capacity(new.len());
-        for line in &new {
-            let start = bytes.len();
-            encode(&mut bytes, line);
-            added.push(Entry {
-                id: line.id,
-                at: self.end + start as u64,
-                length: (bytes.len() - start) as u32,
-                severity: self.number(line.severity.as_ref()),
-                fits: line.fits,
-            });
+        let numbers: Vec<u16> = severities
+            .iter()
+            .map(|severity| self.number(Some(severity)))
+            .collect();
+        let base = self.blocks.len() as u32;
+        for entry in &mut entries {
+            if let Some((block, index)) = entry.block() {
+                entry.at = in_block(block + base, index);
+            }
+            entry.severity = entry.severity().checked_sub(1).map_or(0, |at| numbers[at]);
         }
-        file.write_all_at(&bytes, self.end)
-            .map_err(|error| no_room(&error))?;
-        self.end += bytes.len() as u64;
+        for (number, (block, lines)) in (base..).zip(blocks) {
+            Arc::make_mut(&mut self.blocks).push(Some(block));
+            if let Some(lines) = lines {
+                self.cache.put(number, lines);
+            }
+        }
         let from = self.before(first);
-        self.insert(added)?;
+        self.insert(entries)?;
         Ok(Some(from))
     }
 
@@ -590,6 +1677,56 @@ impl Store {
         Some(at)
     }
 
+    pub fn drop_source(&mut self, source: SourceId) {
+        let gone: Vec<bool> = self
+            .blocks
+            .iter()
+            .map(|block| block.as_ref().is_none_or(|block| block.source == source))
+            .collect();
+        let mut kept = Vec::with_capacity(self.sealed.len());
+        for chunk in self.sealed.clone().iter() {
+            let whole = chunk.indexed.as_ref().and_then(|indexed| {
+                let mut parts = indexed.parts.iter();
+                let dropped = parts.next().map(|part| gone[part.block as usize])?;
+                parts
+                    .all(|part| gone[part.block as usize] == dropped)
+                    .then_some(dropped)
+            });
+            match whole {
+                Some(true) => {}
+                Some(false) => kept.push(chunk.clone()),
+                None => {
+                    let held = self.load(chunk);
+                    if held.iter().all(|entry| entry.id.source != source) {
+                        kept.push(chunk.clone());
+                        continue;
+                    }
+                    let left: Vec<_> = held
+                        .iter()
+                        .copied()
+                        .filter(|entry| entry.id.source != source)
+                        .collect();
+                    match self.seal(&left) {
+                        Ok(pieces) => kept.extend(pieces),
+                        Err(_) => kept.push(chunk.clone()),
+                    }
+                }
+            }
+        }
+        self.sealed = Arc::new(kept);
+        self.renumber(0);
+        Arc::make_mut(&mut self.tail).retain(|entry| entry.id.source != source);
+        for (block, gone) in Arc::make_mut(&mut self.blocks).iter_mut().zip(&gone) {
+            if *gone {
+                *block = None;
+            }
+        }
+        self.cache.forget(|block| !gone[block as usize]);
+        self.answers().0.clear();
+        self.fetched().clear();
+    }
+
+    #[cfg(test)]
     pub fn retain(&mut self, keep: impl Fn(LineId) -> bool) {
         let mut kept = Vec::with_capacity(self.sealed.len());
         for chunk in self.sealed.clone().iter() {
@@ -612,9 +1749,14 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use pulse_core::SourceId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use pulse_core::{
+        Assembler, Cutter, FileInfo, Format, Formats, Index, Kept, SourceId, describe,
+    };
 
     use super::*;
+    use crate::{blocks::Origin, testing::TestFormat};
 
     fn line(at: i64, offset: u64, message: &str) -> Arc<Line> {
         Arc::new(Line {
@@ -628,7 +1770,7 @@ mod tests {
                 .is_multiple_of(2)
                 .then(|| Severity::Name(format!("s{}", offset % 6))),
             message: message.into(),
-            fields: vec![("k".into(), format!("v{offset}").into())],
+            fields: vec![("k".into(), format!("v{offset}").into())].into(),
             raw: format!("{at} {message} k=v{offset}").into(),
             fits: !offset.is_multiple_of(3),
         })
@@ -639,6 +1781,149 @@ mod tests {
         (0..store.len())
             .map(|at| store.line(at, &mut cursor))
             .collect()
+    }
+
+    #[derive(Default)]
+    struct Far {
+        bytes: Vec<u8>,
+        singles: AtomicUsize,
+        batches: AtomicUsize,
+    }
+
+    impl Kept for Far {
+        fn read_exact_at(&self, into: &mut [u8], at: u64) -> io::Result<()> {
+            self.singles.fetch_add(1, Ordering::SeqCst);
+            let (from, length) = (at as usize, into.len());
+            into.copy_from_slice(&self.bytes[from..from + length]);
+            Ok(())
+        }
+
+        fn read_many(&self, wanted: &mut [(u64, Vec<u8>)]) -> io::Result<()> {
+            self.batches.fetch_add(1, Ordering::SeqCst);
+            for (at, into) in wanted {
+                let (from, length) = (*at as usize, into.len());
+                into.copy_from_slice(&self.bytes[from..from + length]);
+            }
+            Ok(())
+        }
+    }
+
+    impl Index for Far {
+        fn pieces(&self) -> Result<Option<Vec<Piece>>, Problem> {
+            Ok(None)
+        }
+
+        fn end(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn marks(
+            &self,
+            _: &Asked,
+            _: usize,
+            _: &dyn Fn() -> bool,
+        ) -> Option<Vec<(usize, Vec<u16>)>> {
+            None
+        }
+    }
+
+    #[test]
+    fn lines_written_as_they_arrive_read_back_in_time_order() {
+        let mut store = Store::default();
+        let mut waiting = Packed::default();
+        let (streams, each) = (60_i64, 700_i64);
+        for stream in 0..streams {
+            let lines: Vec<_> = (0..each)
+                .map(|n| {
+                    let at = n * streams + stream;
+                    line(at, at as u64, &format!("from stream {stream}"))
+                })
+                .collect();
+            let mut batch = Packed::from(lines);
+            store.stage(&mut batch).unwrap();
+            assert!(batch.bytes.is_empty());
+            waiting.append(batch);
+        }
+        store.add(waiting).unwrap();
+        let held = all(&store);
+        assert_eq!(held.len(), (streams * each) as usize);
+        for (at, found) in held.iter().enumerate() {
+            assert_eq!(found.id.at, at as i64);
+            assert_eq!(
+                &*found.message,
+                format!("from stream {}", at % streams as usize)
+            );
+        }
+    }
+
+    #[test]
+    fn scattered_errors_in_a_served_log_are_fetched_in_one_batch() {
+        let padding = "x".repeat(1_000);
+        let text: String = (0..2_000)
+            .map(|n| {
+                let level = if n % 10 == 0 { "error" } else { "info" };
+                format!("{n} {level} m{n} {padding}\n")
+            })
+            .collect();
+        let far = Arc::new(Far {
+            bytes: text.clone().into_bytes(),
+            ..Far::default()
+        });
+        let format: Arc<dyn Format> = Arc::new(TestFormat);
+        let assembler = Assembler::new(
+            SourceId(1),
+            Formats::new(Some(format.clone()), vec![format]),
+            HashMap::new(),
+        );
+        let info = FileInfo {
+            name: "big.log".into(),
+            path: "/big.log".into(),
+            size: text.len() as u64,
+            modified: None,
+            identity: None,
+            can_read: true,
+        };
+        let origin = Arc::new(Origin {
+            bytes: far.clone(),
+            server: Some(far.clone()),
+            info: info.clone(),
+            number: 1,
+            assembler: assembler.fork(),
+        });
+        let mut parsing = assembler;
+        let mut cutter = Cutter::new(None, 512);
+        let mut lines = Vec::new();
+        let mut offset = 0;
+        for line in text.lines() {
+            parsing.push(&info, 1, offset, line, &mut lines);
+            offset += line.len() as u64 + 1;
+        }
+        cutter.push(lines);
+        let mut blocks: Vec<_> = std::iter::from_fn(|| cutter.cut()).collect();
+        blocks.extend(cutter.last(offset));
+        let mut store = Store::default();
+        for (number, (at, lines)) in blocks.into_iter().enumerate() {
+            let piece = describe(at, &lines, None);
+            let block = Block {
+                origin: origin.clone(),
+                source: SourceId(1),
+                at: piece.block.clone(),
+                piece: number,
+            };
+            store.add_served(Arc::new(block), &piece).unwrap();
+        }
+        assert_eq!(store.len(), 2_000);
+        let errors: Vec<usize> = (0..2_000).step_by(10).collect();
+
+        store.prepare(errors.iter().copied());
+        let mut cursor = Cursor::default();
+        for at in errors {
+            let line = store.line(at, &mut cursor);
+            assert!(line.message.starts_with(&format!("m{at} ")));
+        }
+
+        assert_eq!(far.batches.load(Ordering::SeqCst), 1);
+        assert_eq!(far.singles.load(Ordering::SeqCst), 0);
     }
 
     #[test]

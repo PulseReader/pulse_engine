@@ -6,5 +6,10 @@ description = "Runs PulseReader's loading, searching and following away from the
 publish = false
 
 [dependencies]
-pulse_core = { git = "ssh://git@github.com/PulseReader/pulse_core.git", branch = "main" }
+pulse_core = { git = "ssh://git@github.com/PulseReader/pulse_core.git", branch = "main", features = ["fields"] }
 async-channel = "2"
+libc = "0.2"
+rayon = "1"
+
+[dev-dependencies]
+pulse_sources = { git = "ssh://git@github.com/PulseReader/pulse_sources.git", branch = "main" }

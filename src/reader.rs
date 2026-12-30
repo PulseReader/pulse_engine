@@ -11,15 +11,22 @@ use std::{
 };
 
 use pulse_core::{
-    Assembler, CUSTOM_PATTERN, Days, FieldRole, FileId, FileInfo, FileSet, Format, Formats, Line,
-    LineId, Load, Millis, ParsedField, PatternFormat, Place, Problem, ProblemKind, Reader, Source,
-    Splitter, Status, age, dated, first_number, group_files, leading_clock, live_file, rotation,
-    unpacked_name, without_codes,
+    Assembler, BlockAt, CUSTOM_PATTERN, Cutter, Days, FieldRole, FileId, FileInfo, FileSet, Format,
+    Formats, INDEX_OVER, IndexRequest, Line, LineId, Load, Location, Millis, Offer, ParsedField,
+    PatternFormat, Piece, Place, Problem, ProblemKind, Reader, Source, Splitter, Status, age,
+    dated, first_number, group_files, leading_clock, live_file, rotation, unpacked_name,
+    without_codes,
 };
 
+use rayon::prelude::*;
+
 use crate::{
+    blocks::{BLOCK_LINES, Block, Origin},
+    bulk::{LARGE, pieces, windows},
     connect::{Connections, lock},
     engine::Event,
+    store::Packed,
+    turns::{Turn, Turns},
 };
 
 const BLOCK: usize = 64 * 1024;
@@ -28,16 +35,21 @@ const HEAD: usize = 64;
 const SAMPLE: usize = 20;
 const HEADERS: usize = 3;
 const EARLIER: usize = 10_000;
-const IN_FLIGHT: usize = 16;
+const ENTRY_WITHIN: u64 = 1024 * 1024;
+const UNPACKED_TO_LOOK_BACK: u64 = 16 * 1024 * 1024;
+const LONG: u64 = 64 * 1024 * 1024;
+const IN_FLIGHT: usize = 4 * 1024 * 1024;
 const QUIET: Duration = Duration::from_secs(1);
 const WAIT: Duration = Duration::from_millis(200);
 const GONE: Duration = Duration::from_secs(2);
 const LONGEST_RETRY: u64 = 60;
+const SHOWN_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(crate) struct Control {
     pub cancel: AtomicBool,
     pub follow: AtomicBool,
+    pub arriving: AtomicBool,
     pub try_now: AtomicBool,
     pub earlier: AtomicUsize,
     pub skip: Mutex<HashSet<u32>>,
@@ -58,7 +70,8 @@ impl Control {
 }
 
 pub(crate) enum FromReader {
-    Lines(Vec<Arc<Line>>),
+    Lines(Packed),
+    Arrived(i64),
     Retract(LineId),
     Marker(LineId, Arc<str>),
     Rotated {
@@ -76,18 +89,26 @@ pub(crate) enum FromReader {
         name: String,
     },
     Loaded,
+    Reset,
+    Served {
+        origin: Arc<Origin>,
+        pieces: Vec<(usize, Piece)>,
+    },
     Earlier {
         more: bool,
     },
     Problem(Problem),
+    ConnectFailed(Problem),
 }
 
 pub(crate) struct Job {
     pub epoch: u64,
     pub in_flight: Arc<AtomicUsize>,
+    pub turns: Arc<Turns>,
     pub source: Source,
     pub formats: Vec<Arc<dyn Format>>,
     pub pattern: String,
+    pub zone: Millis,
     pub roles: HashMap<String, HashMap<String, FieldRole>>,
     pub connections: Arc<Connections>,
     pub control: Arc<Control>,
@@ -119,10 +140,22 @@ struct State {
     batch: Vec<Arc<Line>>,
     missing: Option<Instant>,
     told_missing: bool,
+    indexed: bool,
+    reload: bool,
 }
 
 fn longer(delay: u64) -> u64 {
     (delay * 2).min(LONGEST_RETRY)
+}
+
+fn about_connecting(kind: ProblemKind) -> bool {
+    matches!(
+        kind,
+        ProblemKind::Unreachable
+            | ProblemKind::ConnectionLost
+            | ProblemKind::SignInRefused
+            | ProblemKind::ServerKeyChanged
+    )
 }
 
 fn cancelled() -> Problem {
@@ -202,6 +235,75 @@ fn start_of_last_lines(
         at = from;
     }
     Ok((0, found + 1))
+}
+
+fn start_of_entry(
+    reader: &mut dyn Reader,
+    file: &FileInfo,
+    start: u64,
+    assembler: &Assembler,
+    control: &Control,
+) -> Result<u64, Problem> {
+    if start == 0 || begins_at(reader, file, start, assembler)? {
+        return Ok(start);
+    }
+    let found = record_before(reader, file, start, assembler, control)?;
+    Ok(found.map_or(start, |(at, _)| at))
+}
+
+fn text_of(line: &[u8]) -> Cow<'_, str> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    String::from_utf8_lossy(line)
+}
+
+fn begins_at(
+    reader: &mut dyn Reader,
+    file: &FileInfo,
+    at: u64,
+    assembler: &Assembler,
+) -> Result<bool, Problem> {
+    if assembler.is_undecided() {
+        return Ok(true);
+    }
+    let mut buffer = vec![0; BLOCK];
+    let read = fill(reader, file, at, &mut buffer)?;
+    Ok(buffer[..read]
+        .split_inclusive(|byte| *byte == b'\n')
+        .next()
+        .is_none_or(|line| assembler.begins_a_record(file, &text_of(line))))
+}
+
+fn record_before(
+    reader: &mut dyn Reader,
+    file: &FileInfo,
+    end: u64,
+    assembler: &Assembler,
+    control: &Control,
+) -> Result<Option<(u64, String)>, Problem> {
+    let mut buffer = Vec::new();
+    let mut size = BLOCK as u64;
+    loop {
+        control.check()?;
+        let from = end.saturating_sub(size);
+        buffer.resize((end - from) as usize, 0);
+        let read = fill(reader, file, from, &mut buffer)?;
+        let mut at = read;
+        for line in buffer[..read].split_inclusive(|byte| *byte == b'\n').rev() {
+            at -= line.len();
+            if at == 0 && from > 0 {
+                break;
+            }
+            let text = text_of(line);
+            if assembler.begins_a_record(file, &text) {
+                return Ok(Some((from + at as u64, text.into_owned())));
+            }
+        }
+        if from == 0 || size >= ENTRY_WITHIN {
+            return Ok(None);
+        }
+        size *= 4;
+    }
 }
 
 fn likely(
@@ -331,15 +433,24 @@ impl Job {
         let mut delay = 1;
         let mut loaded = false;
         let mut used = None;
+        let mut asked = self.control.try_now.swap(false, Ordering::Relaxed);
         while !self.control.cancelled() {
-            let Err(problem) = self.attempt(&mut used, &mut state, &mut loaded, &mut delay) else {
+            let Err(problem) =
+                self.attempt(&mut used, &mut state, &mut loaded, &mut delay, &mut asked)
+            else {
                 return;
             };
             if self.control.cancelled() {
                 return;
             }
+            let told = asked && about_connecting(problem.kind);
+            if told {
+                self.send(FromReader::ConnectFailed(problem.clone()));
+            }
             if !problem.kind.can_retry() {
-                self.send(FromReader::Problem(problem.clone()));
+                if !told {
+                    self.send(FromReader::Problem(problem.clone()));
+                }
                 self.status(Status::Failed(problem));
                 if !loaded {
                     self.send(FromReader::Loaded);
@@ -356,19 +467,20 @@ impl Job {
             self.status(Status::Retrying {
                 at: now() + delay as Millis * 1_000,
             });
-            self.pause(Duration::from_secs(delay));
+            asked = self.pause(Duration::from_secs(delay));
             delay = longer(delay);
         }
     }
 
-    fn pause(&self, length: Duration) {
+    fn pause(&self, length: Duration) -> bool {
         let start = Instant::now();
-        while start.elapsed() < length
-            && !self.control.cancelled()
-            && !self.control.try_now.swap(false, Ordering::Relaxed)
-        {
+        while start.elapsed() < length && !self.control.cancelled() {
+            if self.control.try_now.swap(false, Ordering::Relaxed) {
+                return true;
+            }
             thread::sleep(Duration::from_millis(20));
         }
+        false
     }
 
     fn send(&self, message: FromReader) {
@@ -385,14 +497,27 @@ impl Job {
         self.send(FromReader::Status(status));
     }
 
-    fn flush(&self, state: &mut State) {
-        if !state.batch.is_empty() {
-            while self.in_flight.load(Ordering::Relaxed) >= IN_FLIGHT && !self.control.cancelled() {
-                thread::sleep(Duration::from_millis(1));
-            }
-            self.in_flight.fetch_add(1, Ordering::Relaxed);
-            self.send(FromReader::Lines(std::mem::take(&mut state.batch)));
+    fn send_lines(&self, lines: Packed) {
+        if lines.is_empty() {
+            return;
         }
+        while self.in_flight.load(Ordering::Relaxed) >= IN_FLIGHT && !self.control.cancelled() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.in_flight.fetch_add(lines.size(), Ordering::Relaxed);
+        let count = lines.len() as i64;
+        self.send(FromReader::Lines(lines));
+        self.arrived(count);
+    }
+
+    fn arrived(&self, lines: i64) {
+        if self.control.arriving.load(Ordering::Relaxed) {
+            self.send(FromReader::Arrived(lines));
+        }
+    }
+
+    fn flush(&self, state: &mut State) {
+        self.send_lines(std::mem::take(&mut state.batch).into());
         self.send(FromReader::Format {
             name: state.assembler.format_name().map(str::to_string),
             misfits: state.assembler.misfits(),
@@ -411,6 +536,7 @@ impl Job {
         state: &mut Option<State>,
         loaded: &mut bool,
         delay: &mut u64,
+        asked: &mut bool,
     ) -> Result<(), Problem> {
         let place = used
             .insert(self.connections.place(&self.source.location)?)
@@ -440,6 +566,8 @@ impl Job {
             self.send(FromReader::Loaded);
         }
         *delay = 1;
+        *asked = false;
+        self.control.try_now.store(false, Ordering::Relaxed);
         let mut following = None;
         loop {
             if self.control.cancelled() {
@@ -451,9 +579,21 @@ impl Job {
             }
             let follow = self.control.follow.load(Ordering::Relaxed);
             if follow {
-                self.poll(reader.as_mut(), state)?;
+                self.control.arriving.store(true, Ordering::Relaxed);
+                let polled = self.poll(reader.as_mut(), state);
+                self.control.arriving.store(false, Ordering::Relaxed);
+                polled?;
+                if state.reload {
+                    let set = self.listing(reader.files()?);
+                    if let Some(set) = set {
+                        self.send(FromReader::Reset);
+                        *state = self.load(reader.as_mut(), &set)?;
+                    }
+                }
                 if state.current.grew_at.elapsed() >= QUIET {
+                    self.control.arriving.store(true, Ordering::Relaxed);
                     self.show_tail(state);
+                    self.control.arriving.store(false, Ordering::Relaxed);
                 }
             }
             if following != Some(follow) {
@@ -581,7 +721,7 @@ impl Job {
                                 wanted,
                                 &self.control,
                             )?;
-                            start = at;
+                            start = start_of_entry(reader, &whole, at, &assembler, &self.control)?;
                             wanted = wanted.saturating_sub(found);
                         }
                     }
@@ -633,10 +773,32 @@ impl Job {
             batch: Vec::new(),
             missing: None,
             told_missing: false,
+            indexed: false,
+            reload: false,
         };
+        if let Some((_, file, start, _)) = plan.last() {
+            let earlier = &state.older;
+            self.join_to_earlier(
+                reader,
+                &mut state.assembler,
+                (file, *start),
+                earlier,
+                |older| Some(older.info.clone()),
+            )?;
+        }
         for (number, file, start, newest) in plan.into_iter().rev() {
+            let served = match start {
+                0 => self.read_served(reader, &mut state, &file, number)?,
+                _ => None,
+            };
             if newest {
+                if let Some(end) = served {
+                    state.current.splitter = Splitter::at(end);
+                }
                 self.read_current(reader, &mut state)?;
+                continue;
+            }
+            if served.is_some() {
                 continue;
             }
             let mut splitter = Splitter::at(start);
@@ -679,6 +841,30 @@ impl Job {
             ..file.clone()
         };
         let mut days = Days::starting(from);
+        let mut from = from;
+        if self.is_large(file, from, end) {
+            let until = end.unwrap_or(u64::MAX);
+            from = windows(reader, file, from, until, |offset, bytes| {
+                self.control.check()?;
+                let noted: Vec<Vec<_>> = pieces(bytes, |_| true)
+                    .into_par_iter()
+                    .map(|piece| {
+                        let mut noted = Vec::new();
+                        let mut splitter = Splitter::at(offset + piece.start as u64);
+                        splitter.push(&bytes[piece], |offset, text| {
+                            if let Some((clock, at)) = assembler.clock_of(&bounded, &text) {
+                                noted.push((offset, clock, at));
+                            }
+                        });
+                        noted
+                    })
+                    .collect();
+                for (offset, clock, at) in noted.into_iter().flatten() {
+                    days.note(offset, clock, at);
+                }
+                Ok(())
+            })?;
+        }
         let mut splitter = Splitter::at(from);
         let mut buffer = vec![0; BLOCK];
         loop {
@@ -701,6 +887,53 @@ impl Job {
         Ok(())
     }
 
+    fn join_to_earlier(
+        &self,
+        reader: &mut dyn Reader,
+        assembler: &mut Assembler,
+        (file, start): (&FileInfo, u64),
+        earlier: &[Older],
+        found: impl Fn(&Older) -> Option<FileInfo>,
+    ) -> Result<(), Problem> {
+        if earlier.is_empty() || begins_at(reader, file, start, assembler)? {
+            return Ok(());
+        }
+        let mut searched = 0;
+        for older in earlier.iter().rev() {
+            let Some(file) = found(older) else {
+                break;
+            };
+            if compressed(&file.name) && file.size > UNPACKED_TO_LOOK_BACK {
+                break;
+            }
+            let looked = jumpable(reader, &file).and_then(|whole| {
+                let Some(whole) = whole else {
+                    return Ok(None);
+                };
+                let end = older.end.unwrap_or(whole.size);
+                let record = record_before(reader, &whole, end, assembler, &self.control)?;
+                if let Some((at, _)) = &record {
+                    self.survey(reader, assembler, &whole, older.number, *at)?;
+                }
+                Ok(Some((whole, end, record)))
+            });
+            match looked {
+                Ok(Some((whole, _, Some((at, text))))) => {
+                    let mut one = assembler.fork();
+                    one.push(&whole, older.number, at, &text, &mut Vec::new());
+                    assembler.resume(one.parent());
+                    break;
+                }
+                Ok(Some((_, end, None))) if searched + end < ENTRY_WITHIN => searched += end,
+                Err(problem) if problem.kind.can_retry() || self.control.cancelled() => {
+                    return Err(problem);
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
     fn read_range(
         &self,
         reader: &mut dyn Reader,
@@ -712,8 +945,12 @@ impl Job {
     ) -> Result<Option<LineId>, Problem> {
         let from = splitter.position();
         self.survey(reader, &mut state.assembler, file, number, from)?;
+        let _turn = self.turn_for_all(file, from, end)?;
+        let (reached, mut last) = self.read_together(reader, state, file, number, from, end)?;
+        if reached > from {
+            *splitter = Splitter::at(reached);
+        }
         let mut buffer = vec![0; BLOCK];
-        let mut last = None;
         loop {
             if self.control.cancelled() {
                 return Err(cancelled());
@@ -749,7 +986,270 @@ impl Job {
         last
     }
 
+    fn turn(&self) -> Result<Option<Turn>, Problem> {
+        if self.source.location != Location::ThisComputer {
+            return Ok(None);
+        }
+        match self.turns.take(|| self.control.cancelled()) {
+            Some(turn) => Ok(Some(turn)),
+            None => Err(cancelled()),
+        }
+    }
+
+    fn turn_for_all(
+        &self,
+        file: &FileInfo,
+        from: u64,
+        end: Option<u64>,
+    ) -> Result<Option<Turn>, Problem> {
+        if end.unwrap_or(file.size).saturating_sub(from) > LONG {
+            return Ok(None);
+        }
+        self.turn()
+    }
+
+    fn is_large(&self, file: &FileInfo, from: u64, end: Option<u64>) -> bool {
+        let size = if compressed(&file.name) {
+            file.size.saturating_mul(8)
+        } else {
+            file.size
+        };
+        self.source.location == Location::ThisComputer
+            && end.unwrap_or(size).saturating_sub(from) >= LARGE
+    }
+
+    fn read_together(
+        &self,
+        reader: &mut dyn Reader,
+        state: &mut State,
+        file: &FileInfo,
+        number: u32,
+        from: u64,
+        end: Option<u64>,
+    ) -> Result<(u64, Option<LineId>), Problem> {
+        let mut last = None;
+        if state.assembler.is_undecided() || !self.is_large(file, from, end) {
+            return Ok((from, last));
+        }
+        let mut until = end.unwrap_or(u64::MAX);
+        if state.assembler.counts_days() {
+            until = until.min(state.assembler.days_until(number).unwrap_or(0));
+        }
+        self.flush(state);
+        let origin = self.indexable(reader, &state.assembler, file, number)?;
+        let mut blocks =
+            origin.map(|origin| (origin, Cutter::new(state.assembler.parent(), BLOCK_LINES)));
+        let assembler = &mut state.assembler;
+        let indexed = blocks.is_some();
+        let long = end.unwrap_or(file.size).saturating_sub(from) > LONG;
+        let reached = windows(reader, file, from, until, |offset, bytes| {
+            self.control.check()?;
+            let _turn = if long { self.turn()? } else { None };
+            let found = pieces(bytes, |line| {
+                assembler.begins_a_record(file, &String::from_utf8_lossy(line))
+            });
+            let work: Vec<_> = found
+                .into_iter()
+                .enumerate()
+                .map(|(ix, piece)| {
+                    let part = if ix == 0 {
+                        assembler.split_off()
+                    } else {
+                        assembler.fork()
+                    };
+                    (piece, part)
+                })
+                .collect();
+            let mut done: Vec<_> = work
+                .into_par_iter()
+                .map(|(piece, mut part)| {
+                    let mut lines = Vec::new();
+                    let mut splitter = Splitter::at(offset + piece.start as u64);
+                    splitter.push(&bytes[piece], |offset, text| {
+                        part.push(file, number, offset, &text, &mut lines);
+                    });
+                    let first = lines.first().map(|line| line.id.at);
+                    let last = lines.last().map(|line| line.id);
+                    let packed = if indexed {
+                        Packed::default()
+                    } else {
+                        Packed::from(std::mem::take(&mut lines))
+                    };
+                    (part, packed, lines, first, last)
+                })
+                .collect();
+            for ix in 1..done.len() {
+                let Some(at) = done[ix].3 else {
+                    continue;
+                };
+                let (part, packed, lines, ..) = &mut done[ix - 1];
+                if part.has_orphans() {
+                    let mut orphans = Vec::new();
+                    part.release(at, &mut orphans);
+                    if indexed {
+                        lines.append(&mut orphans);
+                        lines.sort_by_key(|line| line.id.offset);
+                    } else {
+                        packed.append(orphans.into());
+                    }
+                }
+            }
+            for (part, packed, lines, _, found) in done {
+                assembler.rejoin(part);
+                match &mut blocks {
+                    Some((origin, cutter)) => {
+                        cutter.push(lines);
+                        while let Some(block) = cutter.cut() {
+                            self.send_lines(self.block(origin, block));
+                        }
+                    }
+                    None => self.send_lines(packed),
+                }
+                last = found.or(last);
+            }
+            self.send(FromReader::Format {
+                name: assembler.format_name().map(str::to_string),
+                misfits: assembler.misfits(),
+            });
+            Ok(())
+        })?;
+        if let Some((origin, cutter)) = &mut blocks
+            && let Some(block) = cutter.last(reached)
+        {
+            self.send_lines(self.block(origin, block));
+        }
+        state.indexed |= indexed && reached > from;
+        Ok((reached, last))
+    }
+
+    fn indexable(
+        &self,
+        reader: &mut dyn Reader,
+        assembler: &Assembler,
+        file: &FileInfo,
+        number: u32,
+    ) -> Result<Option<Arc<Origin>>, Problem> {
+        if self.source.load != Load::Everything || compressed(&file.name) {
+            return Ok(None);
+        }
+        Ok(reader.hold(file)?.map(|bytes| {
+            Arc::new(Origin {
+                bytes,
+                server: None,
+                info: file.clone(),
+                number,
+                assembler: assembler.fork(),
+            })
+        }))
+    }
+
+    fn block(&self, origin: &Arc<Origin>, (at, lines): (BlockAt, Vec<Arc<Line>>)) -> Packed {
+        let block = Block {
+            origin: origin.clone(),
+            source: self.source.id,
+            at,
+            piece: 0,
+        };
+        Packed::indexed(Arc::new(block), Arc::new(lines))
+    }
+
+    fn read_served(
+        &self,
+        reader: &mut dyn Reader,
+        state: &mut State,
+        file: &FileInfo,
+        number: u32,
+    ) -> Result<Option<u64>, Problem> {
+        if self.source.location == Location::ThisComputer
+            || self.source.load != Load::Everything
+            || compressed(&file.name)
+            || file.size < INDEX_OVER
+            || state.assembler.counts_days()
+        {
+            return Ok(None);
+        }
+        let Some(format) = state.assembler.preferred() else {
+            return Ok(None);
+        };
+        let request = IndexRequest {
+            format: format.to_string(),
+            pattern: self.pattern.clone(),
+            zone: self.zone,
+            roles: self.roles.clone(),
+        };
+        let (modified, index) = match reader.index(file, &request)? {
+            Offer::No => return Ok(None),
+            Offer::Busy(problem) => {
+                self.send(FromReader::Problem(problem));
+                return Ok(None);
+            }
+            Offer::Index { modified, index } => (modified, index),
+        };
+        self.flush(state);
+        let info = FileInfo {
+            modified,
+            ..file.clone()
+        };
+        let origin = Arc::new(Origin {
+            bytes: index.clone(),
+            server: Some(index.clone()),
+            info,
+            number,
+            assembler: state.assembler.fork(),
+        });
+        let mut taken = 0;
+        let mut parent = None;
+        let mut last = None;
+        let mut held = Vec::new();
+        let mut shown = Instant::now();
+        while let Some(pieces) = index.pieces()? {
+            self.control.check()?;
+            if let Some(piece) = pieces.last() {
+                let (at, offset) = piece.last;
+                last = Some(LineId {
+                    at,
+                    source: self.source.id,
+                    file: number,
+                    offset,
+                });
+                parent = piece.after.clone();
+            }
+            let first = taken;
+            taken += pieces.len();
+            held.extend((first..).zip(pieces));
+            if shown.elapsed() >= SHOWN_EVERY {
+                self.send(FromReader::Served {
+                    origin: origin.clone(),
+                    pieces: std::mem::take(&mut held),
+                });
+                shown = Instant::now();
+            }
+        }
+        if !held.is_empty() {
+            self.send(FromReader::Served {
+                origin,
+                pieces: held,
+            });
+        }
+        state.assembler.resume(parent);
+        state.current.last = last.or(state.current.last);
+        state.indexed = true;
+        Ok(Some(index.end()))
+    }
+
     fn read_current(&self, reader: &mut dyn Reader, state: &mut State) -> Result<(), Problem> {
+        let from = state.current.splitter.position();
+        let _turn = self.turn_for_all(&state.current.info, from, None)?;
+        if state.current.info.identity.is_some() && !state.current.splitter.pending() {
+            let file = state.current.info.clone();
+            let number = state.current.number;
+            let (reached, last) = self.read_together(reader, state, &file, number, from, None)?;
+            if reached > from {
+                state.current.splitter = Splitter::at(reached);
+                state.current.last = last.or(state.current.last);
+                state.current.grew_at = Instant::now();
+            }
+        }
         let mut buffer = vec![0; BLOCK];
         loop {
             if self.control.cancelled() {
@@ -800,6 +1300,7 @@ impl Job {
         if let Some(tail) = state.current.tail.take() {
             self.flush(state);
             self.send(FromReader::Retract(tail));
+            self.arrived(-1);
         }
     }
 
@@ -938,6 +1439,10 @@ impl Job {
                 }
             }
         }
+        if state.indexed && (identity.is_none() || newest.identity == identity) {
+            state.reload = true;
+            return Ok(());
+        }
         let was = state.current.info.name.clone();
         let renamed = moved.as_ref().filter(|file| file.name != was);
         let note = match (&moved, renamed) {
@@ -1044,9 +1549,20 @@ impl Job {
     }
 
     fn load_earlier(&self, reader: &mut dyn Reader, state: &mut State) -> Result<(), Problem> {
+        let following = state.assembler.parent();
+        let read = self.read_older(reader, state);
+        state.assembler.resume(following);
+        read?;
+        self.flush(state);
+        self.send(FromReader::Earlier {
+            more: !state.older.is_empty(),
+        });
+        Ok(())
+    }
+
+    fn read_older(&self, reader: &mut dyn Reader, state: &mut State) -> Result<(), Problem> {
         let files = reader.files()?;
         let mut wanted = EARLIER;
-        state.assembler.forget_parent();
         while wanted > 0 {
             let Some(mut older) = state.older.pop() else {
                 break;
@@ -1062,6 +1578,8 @@ impl Job {
                     let end = older.end.unwrap_or(whole.size);
                     let (start, found) =
                         start_of_last_lines(reader, &whole, end, wanted, &self.control)?;
+                    let start =
+                        start_of_entry(reader, &whole, start, &state.assembler, &self.control)?;
                     Ok((start, found, Some(end)))
                 }
                 None => Ok((0, wanted, older.end)),
@@ -1080,6 +1598,18 @@ impl Job {
             wanted = wanted.saturating_sub(found);
             let mut splitter = Splitter::at(start);
             let number = older.number;
+            state.assembler.forget_parent();
+            if start == 0 {
+                let rotations = state.rotations;
+                self.join_to_earlier(
+                    reader,
+                    &mut state.assembler,
+                    (&file, start),
+                    &state.older,
+                    |older| self.find_older(&files, older, rotations),
+                )
+                .inspect_err(|_| state.older.push(older.clone()))?;
+            }
             let read = self.read_range(reader, state, &file, number, &mut splitter, end);
             if let Err(problem) = read {
                 state.older.push(older);
@@ -1090,18 +1620,153 @@ impl Job {
                 state.older.push(older);
             }
         }
-        state.assembler.forget_parent();
-        self.flush(state);
-        self.send(FromReader::Earlier {
-            more: !state.older.is_empty(),
-        });
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use pulse_core::{DAY, Parsed, Servers, SourceId, leading_clock};
+
     use super::*;
+    use crate::{
+        store::{Cursor, Store},
+        testing::{TestFiles, TestFormat, TestServers},
+    };
+
+    struct ClockOnly;
+
+    impl Format for ClockOnly {
+        fn name(&self) -> &str {
+            "Clock"
+        }
+
+        fn parse(&self, line: &str, _: &FileInfo) -> Option<Parsed> {
+            let clock = leading_clock(line)?;
+            Some(Parsed {
+                at: Some(100 * DAY + clock),
+                fields: Vec::new(),
+            })
+        }
+    }
+
+    struct Loaded {
+        lines: Vec<Arc<Line>>,
+        told: Option<(Option<String>, usize)>,
+        batches: usize,
+    }
+
+    fn loaded(format: Arc<dyn Format>, text: &str, location: Location) -> Loaded {
+        let files = TestFiles::default();
+        files.append("/l/big.log", text);
+        let (events, received) = mpsc::channel();
+        let servers: Arc<dyn Servers> = Arc::new(TestServers::default());
+        let job = Job {
+            epoch: 1,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            turns: Arc::default(),
+            source: Source {
+                id: SourceId(1),
+                project: pulse_core::UNMAPPED,
+                location,
+                folder: "/l".into(),
+                name: "big.log".into(),
+                format: None,
+                filters: Vec::new(),
+                load: Load::Everything,
+                follow: false,
+                read_as: None,
+                connected: None,
+            },
+            formats: vec![format],
+            pattern: String::new(),
+            zone: pulse_core::Clock::UTC.offset,
+            roles: HashMap::new(),
+            connections: Arc::new(Connections::new(
+                Arc::new(files.clone()),
+                servers,
+                events.clone(),
+            )),
+            control: Arc::default(),
+            events,
+        };
+        let listed = files.list("/l").unwrap();
+        let set = job.listing(listed).unwrap();
+        let mut reader = files.reader(&set).unwrap();
+        job.load(reader.as_mut(), &set).unwrap();
+        drop(job);
+        let mut store = Store::default();
+        let (mut told, mut batches) = (None, 0);
+        while let Ok(event) = received.try_recv() {
+            let Event::Reader { message, .. } = event else {
+                continue;
+            };
+            match message {
+                FromReader::Lines(lines) => {
+                    batches += 1;
+                    store.add(lines).unwrap();
+                }
+                FromReader::Format { name, misfits } => told = Some((name, misfits)),
+                _ => {}
+            }
+        }
+        let mut cursor = Cursor::default();
+        let lines = (0..store.len())
+            .map(|at| store.line(at, &mut cursor))
+            .collect();
+        Loaded {
+            lines,
+            told,
+            batches,
+        }
+    }
+
+    fn same_either_way(format: Arc<dyn Format>, text: &str) -> Vec<Arc<Line>> {
+        let together = loaded(format.clone(), text, Location::ThisComputer);
+        let alone = loaded(format, text, Location::Server("elsewhere".into()));
+        assert_ne!(together.batches, alone.batches);
+        assert_eq!(together.told, alone.told);
+        assert_eq!(together.lines.len(), alone.lines.len());
+        for (one, other) in together.lines.iter().zip(&alone.lines) {
+            assert_eq!(one, other);
+        }
+        together.lines
+    }
+
+    #[test]
+    fn a_large_file_read_in_parts_gives_the_same_lines() {
+        let mut text = "no time yet\n".repeat(900);
+        for n in 0..6_000 {
+            let level = ["INFO", "WARN", "ERROR"][n % 3];
+            text.push_str(&format!("{n} {level} request {n} done ms={}\n", n % 97));
+            for frame in 0..n % 4 {
+                text.push_str(&format!("    at frame {frame} of {n}\n"));
+            }
+            if n % 50 == 0 {
+                text.push_str("loose words\r\n\n");
+            }
+        }
+        text.push_str("6000 INFO no newline at the end");
+        let lines = same_either_way(Arc::new(TestFormat), &text);
+        assert_eq!(lines.len(), text.lines().count() - 1);
+    }
+
+    #[test]
+    fn days_are_counted_the_same_way_in_parts() {
+        let mut text = String::new();
+        for n in 0..9_000u64 {
+            let at = n * 97 % 86_400;
+            text.push_str(&format!(
+                "{:02}:{:02}:{:02} line {n}\n",
+                at / 3600,
+                at / 60 % 60,
+                at % 60
+            ));
+        }
+        let lines = same_either_way(Arc::new(ClockOnly), &text);
+        let days = (lines[lines.len() - 1].id.at - lines[0].id.at) / DAY;
+        assert!(days >= 9, "{days}");
+    }
 
     #[test]
     fn retries_double_up_to_a_minute() {
@@ -1109,5 +1774,41 @@ mod tests {
             .take(8)
             .collect();
         assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60]);
+    }
+
+    #[test]
+    fn a_chunk_starts_where_its_first_entry_begins() {
+        let begins = |text: &str, at: usize| {
+            let files = TestFiles::default();
+            files.append("/l/a.log", text);
+            let file = pulse_core::Place::list(&files, "/l").unwrap().remove(0);
+            let set = FileSet {
+                name: "a.log".into(),
+                format: None,
+                covers: None,
+                files: vec![file.clone()],
+            };
+            let mut reader = pulse_core::Place::reader(&files, &set).unwrap();
+            let formats = Formats::new(Some(Arc::new(TestFormat)), Vec::new());
+            let assembler = Assembler::new(SourceId(1), formats, HashMap::new());
+            let control = Control::default();
+            start_of_entry(&mut *reader, &file, at as u64, &assembler, &control).unwrap()
+        };
+        let first = "1 DEBUG first\n";
+        let short = format!("{first}2 DEBUG step\n  one\n  two\n3 DEBUG next\n");
+        let next = short.find("3 DEBUG").unwrap();
+        assert_eq!(
+            begins(&short, short.find("  two").unwrap()),
+            first.len() as u64
+        );
+        assert_eq!(begins(&short, next), next as u64);
+        assert_eq!(begins(&short, 0), 0);
+        let long = format!("{first}2 DEBUG step\n{}", "  more\n".repeat(50_000));
+        assert_eq!(begins(&long, long.len() - 7), first.len() as u64);
+        let longer = format!("{first}{}", "  more\n".repeat(400_000));
+        let near_end = longer.len() - 7;
+        assert_eq!(begins(&longer, near_end), near_end as u64);
+        let untimed = "plain words\n".repeat(10);
+        assert_eq!(begins(&untimed, 60), 60);
     }
 }

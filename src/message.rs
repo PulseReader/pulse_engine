@@ -35,6 +35,11 @@ pub enum Command {
         filter: Filter,
     },
     LoadEarlier(SessionId),
+    Copy {
+        session: SessionId,
+        spans: Vec<(LineId, LineId)>,
+        left_out: Vec<LineId>,
+    },
     Scroll {
         session: SessionId,
         view: u64,
@@ -102,6 +107,11 @@ pub enum Update {
         session: SessionId,
     },
     Ready(SessionId),
+    ConnectFailed {
+        session: SessionId,
+        source: SourceId,
+        problem: Problem,
+    },
     Page {
         session: SessionId,
         request: u64,
@@ -122,6 +132,10 @@ pub enum Update {
         total: usize,
         counts: Counts,
     },
+    LoadingEarlier {
+        session: SessionId,
+        loading: bool,
+    },
     Earlier {
         session: SessionId,
         view: u64,
@@ -132,6 +146,12 @@ pub enum Update {
         before: usize,
         total: usize,
         counts: Counts,
+    },
+    Copied {
+        session: SessionId,
+        text: String,
+        lines: usize,
+        total: usize,
     },
     Hit {
         session: SessionId,

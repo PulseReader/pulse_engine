@@ -12,16 +12,18 @@ use std::{
 
 use pulse_core::{
     Bin, CUSTOM_PATTERN, ERROR_SEVERITY, FieldRole, FileId, FileOverview, Filter, Format, LevelSet,
-    Line, LineId, Location, Overview, Problem, ProblemKind, ProjectId, Source, SourceId,
+    LineId, Location, Millis, Overview, Piece, Problem, ProblemKind, ProjectId, Source, SourceId,
     SourceOverview, Status, Workspace, age, dated, rotation,
 };
 
 use crate::{
+    blocks::{Block, Origin},
     connect::{Connections, lock},
     engine::Event,
     reader::{Control, FromReader, Job},
     search::Snapshot,
-    store::Store,
+    store::{Packed, Store},
+    turns::Turns,
     view::{Lines, View},
 };
 
@@ -36,10 +38,12 @@ struct Tally {
 
 pub(crate) struct Spawner {
     pub formats: Vec<Arc<dyn Format>>,
+    pub zone: Millis,
     pub connections: Arc<Connections>,
     pub events: mpsc::Sender<Event>,
     pub alive: mpsc::Sender<()>,
     pub in_flight: Arc<AtomicUsize>,
+    pub turns: Arc<Turns>,
     pub next_epoch: u64,
 }
 
@@ -107,13 +111,14 @@ pub(crate) struct Session {
     pub markers: BTreeMap<LineId, Arc<str>>,
     pub fields: HashSet<Arc<str>>,
     pub sources: Vec<Running>,
-    pub pending: Vec<Arc<Line>>,
+    pub pending: Packed,
     pub pending_since: Option<Instant>,
     pub pending_first: Option<LineId>,
     pub view: Option<View>,
     pub searching: Option<Searching>,
     pub earlier: HashSet<u64>,
     pub loading_earlier: bool,
+    pub arrived: i64,
     pub ready: bool,
     pub shown: u64,
     pub overview_due: Option<Instant>,
@@ -138,7 +143,13 @@ fn roles_of(
 }
 
 impl Running {
-    fn start(source: Source, workspace: &Workspace, stream: bool, spawner: &mut Spawner) -> Self {
+    fn start(
+        source: Source,
+        workspace: &Workspace,
+        stream: bool,
+        asked: bool,
+        spawner: &mut Spawner,
+    ) -> Self {
         spawner.next_epoch += 1;
         let epoch = spawner.next_epoch;
         let project = workspace.project(source.project);
@@ -148,12 +159,15 @@ impl Running {
         control
             .follow
             .store(stream && source.follow, Ordering::Relaxed);
+        control.try_now.store(asked, Ordering::Relaxed);
         let job = Job {
             epoch,
             in_flight: spawner.in_flight.clone(),
+            turns: spawner.turns.clone(),
             source: source.clone(),
             formats: spawner.formats.clone(),
             pattern: pattern.clone(),
+            zone: spawner.zone,
             roles: roles.clone(),
             connections: spawner.connections.clone(),
             control: control.clone(),
@@ -244,13 +258,14 @@ impl Session {
             markers: BTreeMap::new(),
             fields: HashSet::new(),
             sources: Vec::new(),
-            pending: Vec::new(),
+            pending: Packed::default(),
             pending_since: None,
             pending_first: None,
             view: None,
             searching: None,
             earlier: HashSet::new(),
             loading_earlier: false,
+            arrived: 0,
             ready: false,
             shown: 0,
             overview_due: None,
@@ -349,8 +364,13 @@ impl Session {
         let mut added = false;
         for source in desired {
             if self.sources.iter().all(|r| r.source.id != source.id) {
-                self.sources
-                    .push(Running::start(source, workspace, self.stream, spawner));
+                self.sources.push(Running::start(
+                    source,
+                    workspace,
+                    self.stream,
+                    false,
+                    spawner,
+                ));
                 added = true;
             }
         }
@@ -361,24 +381,39 @@ impl Session {
     }
 
     fn drop_source(&mut self, id: SourceId) {
-        self.outdated();
         if let Some(at) = self.sources.iter().position(|r| r.source.id == id) {
             let running = self.sources.remove(at);
             self.earlier.remove(&running.epoch);
         }
-        self.store.retain(|line| line.source != id);
-        self.pending.retain(|line| line.id.source != id);
+        self.forget_lines(id);
+    }
+
+    pub fn forget_lines(&mut self, id: SourceId) {
+        self.outdated();
+        self.store.drop_source(id);
+        self.pending.retain(|line| line.source != id);
         self.markers.retain(|after, _| after.source != id);
         self.overview_due.get_or_insert_with(Instant::now);
     }
 
-    pub fn restart(&mut self, id: SourceId, workspace: &Workspace, spawner: &mut Spawner) {
+    pub fn restart(
+        &mut self,
+        id: SourceId,
+        workspace: &Workspace,
+        asked: bool,
+        spawner: &mut Spawner,
+    ) {
         let Some(source) = workspace.source(id).cloned() else {
             return;
         };
         self.drop_source(id);
-        self.sources
-            .push(Running::start(source, workspace, self.stream, spawner));
+        self.sources.push(Running::start(
+            source,
+            workspace,
+            self.stream,
+            asked,
+            spawner,
+        ));
         self.ready = false;
     }
 
@@ -418,22 +453,21 @@ impl Session {
         }
     }
 
-    pub fn queue(&mut self, lines: Vec<Arc<Line>>) -> bool {
+    pub fn queue(&mut self, lines: impl Into<Packed>) -> bool {
+        let mut lines = lines.into();
+        if let Err(problem) = self.store.stage(&mut lines) {
+            self.trouble = Some(problem);
+            return false;
+        }
         let mut new_field = false;
-        for line in &lines {
-            for (name, _) in &line.fields {
-                if !self.fields.contains(name) {
-                    self.fields.insert(name.clone());
-                    new_field = true;
-                }
+        for name in lines.names() {
+            if !self.fields.contains(name) {
+                self.fields.insert(name.clone());
+                new_field = true;
             }
         }
-        self.pending_first = self
-            .pending_first
-            .into_iter()
-            .chain(lines.iter().map(|line| line.id))
-            .min();
-        self.pending.extend(lines);
+        self.pending_first = self.pending_first.into_iter().chain(lines.first()).min();
+        self.pending.append(lines);
         self.pending_since.get_or_insert_with(Instant::now);
         new_field
     }
@@ -449,6 +483,37 @@ impl Session {
             self.trouble = Some(problem);
             None
         });
+        if let Some(at) = changed {
+            self.touched(at);
+            self.overview_due.get_or_insert_with(Instant::now);
+        }
+        changed
+    }
+
+    pub fn add_served(
+        &mut self,
+        source: SourceId,
+        origin: &Arc<Origin>,
+        pieces: &[(usize, Piece)],
+    ) -> Option<usize> {
+        let mut changed: Option<usize> = None;
+        for (number, piece) in pieces {
+            for name in &piece.names {
+                if !self.fields.contains(name.as_str()) {
+                    self.fields.insert(name.as_str().into());
+                }
+            }
+            let block = Block {
+                origin: origin.clone(),
+                source,
+                at: piece.block.clone(),
+                piece: *number,
+            };
+            match self.store.add_served(Arc::new(block), piece) {
+                Ok(at) => changed = changed.into_iter().chain(at).min(),
+                Err(problem) => self.trouble = Some(problem),
+            }
+        }
         if let Some(at) = changed {
             self.touched(at);
             self.overview_due.get_or_insert_with(Instant::now);
@@ -573,6 +638,7 @@ impl Session {
         Overview {
             span,
             has_earlier: self.sources.iter().any(|r| r.has_older),
+            arrived: self.arrived,
             bin: width,
             sources,
         }

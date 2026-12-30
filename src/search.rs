@@ -16,6 +16,10 @@ use crate::{
 
 pub(crate) type Shows = Arc<Mutex<HashMap<SessionId, u64>>>;
 
+pub(crate) const COPY_LINES: usize = 200_000;
+const COPY_BYTES: usize = 32 << 20;
+const COPY_AT_ONCE: usize = 4_096;
+
 pub(crate) struct Snapshot {
     pub store: Store,
     pub markers: BTreeMap<LineId, Arc<str>>,
@@ -55,12 +59,20 @@ pub(crate) enum Search {
         wanted: Wanted,
         data: Snapshot,
     },
+    Copy {
+        session: SessionId,
+        positions: Vec<usize>,
+        total: usize,
+        data: Snapshot,
+    },
 }
 
 impl Search {
     fn session(&self) -> SessionId {
         match self {
-            Self::Show { session, .. } | Self::Page { session, .. } => *session,
+            Self::Show { session, .. }
+            | Self::Page { session, .. }
+            | Self::Copy { session, .. } => *session,
         }
     }
 
@@ -95,6 +107,12 @@ impl Search {
                 let closed = || !lock(shows).contains_key(&session);
                 page(session, &data.lines(), filter, wanted, closed).map(Event::Tell)
             }
+            Self::Copy {
+                session,
+                positions,
+                total,
+                data,
+            } => Some(Event::Tell(copy(session, &data.lines(), &positions, total))),
         }
     }
 }
@@ -147,6 +165,9 @@ fn page(
     let start = at.saturating_sub(wanted.before);
     let end = at.saturating_add(wanted.after).min(total);
     let mut cursor = Cursor::default();
+    lines
+        .store
+        .prepare((start..end).filter_map(|line| view.nth_line(line)));
     Some(Update::Page {
         session,
         request: wanted.request,
@@ -158,6 +179,32 @@ fn page(
         total,
         counts,
     })
+}
+
+fn copy(session: SessionId, lines: &Lines, positions: &[usize], total: usize) -> Update {
+    let mut cursor = Cursor::default();
+    let (mut text, mut copied) = (String::new(), 0);
+    'parts: for part in positions.chunks(COPY_AT_ONCE) {
+        lines.store.prepare(part.iter().copied());
+        for &at in part {
+            let line = lines.store.line(at, &mut cursor);
+            let message = line.message.trim_end_matches('\r');
+            if copied > 0 {
+                if text.len() + message.len() >= COPY_BYTES {
+                    break 'parts;
+                }
+                text.push('\n');
+            }
+            text.push_str(message);
+            copied += 1;
+        }
+    }
+    Update::Copied {
+        session,
+        text,
+        lines: copied,
+        total,
+    }
 }
 
 pub(crate) fn no_page(session: SessionId, request: u64) -> Update {

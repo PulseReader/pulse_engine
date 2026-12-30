@@ -47,6 +47,7 @@ impl Format for TimeOnly {
 fn front(files: &TestFiles) -> Front {
     Front::start(Parts {
         formats: vec![Arc::new(TimeOnly)],
+        zone: pulse_core::Clock::UTC,
         ..parts(files, &TestServers::default(), &TestKeeper::default())
     })
 }
@@ -189,5 +190,50 @@ fn copies_that_carry_the_copying_time_do_not_overlap() {
         let found = steps(&front);
         assert_eq!(found[0].0, "step oldest");
         assert_eq!(gaps(&found), [2 * HOUR, 2 * HOUR, HOUR, HOUR]);
+    }
+}
+
+#[test]
+fn a_coloured_entry_cut_by_rotation_keeps_its_level_and_day() {
+    for packed in [false, true] {
+        let files = TestFiles::default();
+        let older = header("22:00:00", "WARN", "step 0").repeat(8)
+            + &header("23:59:59", "ERROR", "step 1")
+            + "SELECT *\n";
+        let newer = "FROM things\nWHERE done\n".to_string()
+            + &header("00:00:01", "WARN", "step 2").repeat(8);
+        files.append("/l/out.log.1", &older);
+        files.date("/l/out.log.1", timestamp("2026-12-21T23:59:59Z").unwrap());
+        files.append("/l/out.log", &newer);
+        files.date("/l/out.log", timestamp("2026-12-22T00:00:01Z").unwrap());
+        if packed {
+            files.rename("/l/out.log.1", "/l/out.log.1.gz");
+            files.pack("/l/out.log.1.gz");
+        }
+
+        let all = |front: &Front| -> Vec<(String, i64, Option<Severity>)> {
+            front
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Row::Line { line, .. } => {
+                        Some((line.message.to_string(), line.id.at, line.severity.clone()))
+                    }
+                    Row::Marker { .. } => None,
+                })
+                .collect()
+        };
+        let whole = all(&open(&files, Load::Everything));
+        assert_eq!(whole.len(), older.lines().count() + newer.lines().count());
+        assert!(whole.iter().all(|line| line.2.is_some()), "{whole:?}");
+        let cut = whole.len() - newer.lines().count();
+        assert_eq!(whole[cut].1, timestamp("2026-12-21T23:59:59Z").unwrap());
+        assert_eq!(whole[cut].2, Some(Severity::Name("ERROR".into())));
+
+        let mut front = open(&files, Load::LastLines(newer.lines().count()));
+        assert_eq!(all(&front), whole[cut..], "packed {packed}");
+        front.send(Command::LoadEarlier(front.session));
+        front.wait("earlier", |u, _| matches!(u, Update::Earlier { .. }));
+        assert_eq!(all(&front), whole, "packed {packed}");
     }
 }

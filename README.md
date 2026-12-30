@@ -36,7 +36,7 @@ The engine also records when a project was made and last opened, when each sourc
 
 ## Large logs
 
-The engine keeps a small record for each line in memory and writes the line's text to a temporary file in `PulseReader/` under the system temp folder. The file is deleted as soon as it is made, so nothing is left behind, but it takes about as much disk space as the logs that were read, and there is no size limit yet. If the disk is full the engine reports `ProblemKind::DiskFull`.
+The engine keeps a small record for each line in memory and writes the line's text to a temporary file in `PulseReader/` under the system temp folder. Where other users can write to that temp folder, as with `/tmp` on Linux, the folder is `PulseReader-<user id>/`, so each user has their own. The file is deleted as soon as it is made, so nothing is left behind, but it takes about as much disk space as the logs that were read, and there is no size limit yet. If the disk is full the engine reports `ProblemKind::DiskFull`.
 
 A front end does not get every row. `Parts::window` says how many it wants at a time (`pulse_engine::WINDOW` is 20,000), and `Rows` and `Earlier` carry that window:
 

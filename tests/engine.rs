@@ -104,6 +104,54 @@ fn sources_are_merged_by_time_searched_and_paged() {
     assert!(front.engine.stop(Duration::from_secs(1)));
 }
 
+fn copy(front: &mut Front, spans: &[(LineId, LineId)], left_out: &[LineId]) -> (String, usize) {
+    front.send(Command::Copy {
+        session: front.session,
+        spans: spans.to_vec(),
+        left_out: left_out.to_vec(),
+    });
+    let update = front.wait("a copy", |u, _| matches!(u, Update::Copied { .. }));
+    let Update::Copied {
+        text, lines, total, ..
+    } = update
+    else {
+        unreachable!()
+    };
+    assert_eq!(lines, total);
+    (text, lines)
+}
+
+#[test]
+fn picked_lines_are_copied_as_their_messages_one_per_line() {
+    let files = TestFiles::default();
+    files.append(
+        "/l/a.log",
+        "1000 INFO one\n2000 ERROR two\n  at frame\n3000 INFO three\n4000 INFO four\n",
+    );
+    let (mut front, _) = stage(&files);
+    front.add(&["/l/a.log"]);
+    front.open(UNMAPPED, false);
+    front.show(everything());
+    front.until_rows("all lines", |rows| rows.len() == 5);
+    let ids: Vec<LineId> = front
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Line { line, .. } => Some(line.id),
+            Row::Marker { .. } => None,
+        })
+        .collect();
+    let (text, lines) = copy(&mut front, &[(ids[1], ids[3])], &[]);
+    assert_eq!((text.as_str(), lines), ("two\n  at frame\nthree", 3));
+    let spans = [(ids[3], ids[4]), (ids[0], ids[1])];
+    let (text, lines) = copy(&mut front, &spans, &[ids[1]]);
+    assert_eq!((text.as_str(), lines), ("one\nthree\nfour", 3));
+    front.show(filter("level=info"));
+    let (text, lines) = copy(&mut front, &[(ids[0], ids[4])], &[ids[3]]);
+    assert_eq!((text.as_str(), lines), ("one\nfour", 2));
+    assert!(front.engine.stop(Duration::from_secs(1)));
+}
+
 #[test]
 fn following_loses_and_repeats_nothing_through_rotations() {
     follow_through_rotations(TestFiles::default());
@@ -265,10 +313,59 @@ fn earlier_lines_are_added_on_request() {
     let Update::Earlier { counts, .. } = update else {
         unreachable!()
     };
+    assert!(
+        front
+            .seen
+            .iter()
+            .any(|u| matches!(u, Update::LoadingEarlier { loading: true, .. }))
+    );
+    front.wait("loaded", |u, _| {
+        matches!(u, Update::LoadingEarlier { loading: false, .. })
+    });
     let levels: usize = counts.levels.iter().map(|level| level.1).sum();
     assert_eq!(levels, 50);
     let expected: Vec<String> = (0..50).map(|n| format!("n{n}")).collect();
     assert_eq!(front.messages(), expected);
+}
+
+#[test]
+fn only_lines_picked_up_while_following_count_as_new() {
+    let files = TestFiles::default();
+    for n in 0..50 {
+        files.append("/l/a.log", &format!("{n} INFO n{n}\n"));
+    }
+    let keeper = TestKeeper::default();
+    {
+        let mut workspace = Workspace::default();
+        workspace.settle();
+        workspace
+            .add_source(
+                UNMAPPED,
+                Location::ThisComputer,
+                "/l",
+                "a.log",
+                Load::LastLines(5),
+            )
+            .unwrap();
+        *keeper.workspace.lock().unwrap() = workspace;
+    }
+    let mut front = Front::start(parts(&files, &TestServers::default(), &keeper));
+    front.open(UNMAPPED, true);
+    front.show(everything());
+    front.until_rows("the last five", |rows| rows.len() == 5);
+    front.send(Command::LoadEarlier(front.session));
+    front.until_rows("all fifty", |rows| rows.len() == 50);
+    assert!(
+        front
+            .seen
+            .iter()
+            .all(|u| !matches!(u, Update::Overview { overview, .. } if overview.arrived != 0))
+    );
+    files.append("/l/a.log", "50 INFO n50\n");
+    front.wait(
+        "one new line",
+        |u, _| matches!(u, Update::Overview { overview, .. } if overview.arrived == 1),
+    );
 }
 
 fn server_stage(password: &str) -> (Front, TestServers) {
@@ -911,4 +1008,109 @@ fn stopping_records_when_followed_sources_were_last_connected() {
     thread::sleep(Duration::from_millis(20));
     assert!(front.engine.stop(Duration::from_secs(5)));
     assert!(keeper.workspace.lock().unwrap().sources[0].connected > first);
+}
+
+fn entries(count: u64) -> String {
+    (0..count)
+        .map(|n| format!("{n} DEBUG step{n}\n  first of {n}\n  second of {n}\n"))
+        .collect()
+}
+
+fn kept(front: &Front) -> Vec<(Option<pulse_core::Severity>, i64, String)> {
+    front
+        .rows
+        .iter()
+        .map(|row| match row {
+            Row::Line { line, .. } => (line.severity.clone(), line.id.at, line.message.to_string()),
+            Row::Marker { .. } => unreachable!(),
+        })
+        .collect()
+}
+
+fn load_the_rest(front: &mut Front) {
+    loop {
+        let before = front.rows.len();
+        front.send(Command::LoadEarlier(front.session));
+        front.wait("earlier", |u, _| {
+            matches!(u, Update::LoadingEarlier { loading: false, .. })
+        });
+        if front.rows.len() == before {
+            break;
+        }
+    }
+}
+
+#[test]
+fn lines_loaded_in_pieces_stay_with_the_entry_they_belong_to() {
+    let files = TestFiles::default();
+    files.append("/l/a.log", &entries(8_000));
+
+    let (mut front, _) = stage(&files);
+    front.add_loading(&["/l/a.log"], Load::Everything);
+    front.open(UNMAPPED, false);
+    front.show(everything());
+    front.until_rows("the whole log", |rows| rows.len() == 24_000);
+    let whole = kept(&front);
+    assert!(whole.iter().all(|line| line.0.is_some()));
+
+    let (mut front, _) = stage(&files);
+    front.add_loading(&["/l/a.log"], Load::LastLines(10));
+    front.open(UNMAPPED, false);
+    front.show(everything());
+    front.until_rows("the newest entries", |rows| rows.len() >= 10);
+    assert_eq!(kept(&front), whole[whole.len() - 12..]);
+    load_the_rest(&mut front);
+    assert_eq!(kept(&front), whole);
+}
+
+#[test]
+fn a_followed_entry_keeps_growing_after_earlier_lines_are_loaded() {
+    let files = TestFiles::default();
+    files.append("/l/a.log", &entries(20));
+    let (mut front, _) = stage(&files);
+    front.add_loading(&["/l/a.log"], Load::LastLines(6));
+    front.open(UNMAPPED, true);
+    front.show(everything());
+    front.until_rows("the newest entries", |rows| rows.len() == 6);
+    load_the_rest(&mut front);
+    let newest = kept(&front).pop().unwrap();
+    files.append("/l/a.log", "  third of 19\n");
+    front.until_rows("the new line", |rows| rows.len() == 61);
+    let added = kept(&front).pop().unwrap();
+    assert_eq!(added, (newest.0, newest.1, "  third of 19".to_string()));
+}
+
+#[test]
+fn an_entry_cut_by_rotation_keeps_its_level_when_loaded_in_pieces() {
+    let text = entries(300);
+    let cut = text.find("  second of 150").unwrap();
+    let deep = text.find("  first of 40").unwrap();
+    let files = TestFiles::default();
+    files.append("/l/a.log.2", &text[..deep]);
+    files.append("/l/a.log.1", &text[deep..cut]);
+    files.append("/l/a.log", &text[cut..]);
+    let loaded = |load| {
+        let (mut front, _) = stage(&files);
+        front.add_loading(&["/l/a.log"], load);
+        front.open(UNMAPPED, false);
+        front.show(everything());
+        front.until_rows("the newest lines", |rows| !rows.is_empty());
+        front
+    };
+    let mut whole = loaded(Load::Everything);
+    whole.until_rows("the whole log", |rows| rows.len() == 900);
+    let whole = kept(&whole);
+    assert!(whole.iter().all(|line| line.0.is_some()));
+
+    for newest in [4, 448, 449, 600] {
+        let mut front = loaded(Load::LastLines(newest));
+        front.until_rows("the newest lines", |rows| rows.len() >= newest);
+        assert_eq!(
+            kept(&front),
+            whole[900 - front.rows.len()..],
+            "last {newest}"
+        );
+        load_the_rest(&mut front);
+        assert_eq!(kept(&front), whole, "last {newest}, then the rest");
+    }
 }

@@ -21,6 +21,7 @@ use crate::{
     Command, Diagnostics, Goto, Parts, Update,
     connect::{Connections, lock},
     reader::{FromReader, now},
+    release,
     search::{self, Search, Shows, Snapshot, Wanted},
     session::{Searching, Session, Spawner, Window},
     view::{Lines, View},
@@ -170,10 +171,12 @@ impl Core {
         Self {
             spawner: Spawner {
                 formats: parts.formats,
+                zone: parts.zone.offset,
                 connections,
                 events,
                 alive,
                 in_flight: Arc::new(AtomicUsize::new(0)),
+                turns: Arc::default(),
                 next_epoch: 0,
             },
             keeper: parts.keeper,
@@ -657,11 +660,14 @@ impl Core {
         self.apply(id);
         self.send_overview(id);
         self.send(Update::Ready(id));
+        release::freed_memory();
     }
 
     fn reader_message(&mut self, epoch: u64, message: FromReader) {
-        if matches!(message, FromReader::Lines(_)) {
-            self.spawner.in_flight.fetch_sub(1, Ordering::Relaxed);
+        if let FromReader::Lines(lines) = &message {
+            self.spawner
+                .in_flight
+                .fetch_sub(lines.size(), Ordering::Relaxed);
         }
         let Some((&id, session)) = self
             .sessions
@@ -693,6 +699,30 @@ impl Core {
                     let changed = session.reset_view();
                     self.send_rows(id, changed);
                 }
+            }
+            FromReader::Served { origin, pieces } => {
+                self.apply(id);
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    return;
+                };
+                let changed = session.add_served(source, &origin, &pieces);
+                if let Some(at) = changed {
+                    let changed = session.update_view(at);
+                    self.send_rows(id, changed);
+                }
+            }
+            FromReader::Reset => {
+                self.apply(id);
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    return;
+                };
+                session.forget_lines(source);
+                let changed = session.reset_view();
+                self.send_rows(id, changed);
+            }
+            FromReader::Arrived(lines) => {
+                session.arrived += lines;
+                session.overview_due.get_or_insert_with(Instant::now);
             }
             FromReader::Retract(line) => {
                 self.apply(id);
@@ -773,6 +803,11 @@ impl Core {
                 session: Some(id),
                 problem,
             }),
+            FromReader::ConnectFailed(problem) => self.send(Update::ConnectFailed {
+                session: id,
+                source,
+                problem,
+            }),
         }
     }
 
@@ -785,6 +820,13 @@ impl Core {
             return;
         };
         session.loading_earlier = true;
+        self.send(Update::LoadingEarlier {
+            session: id,
+            loading: true,
+        });
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
         for running in &session.sources {
             if running.has_older && !running.dead && !running.retrying {
                 session.earlier.insert(running.epoch);
@@ -824,7 +866,12 @@ impl Core {
                 problem,
             });
         }
+        self.send(Update::LoadingEarlier {
+            session: id,
+            loading: false,
+        });
         self.send_overview(id);
+        release::freed_memory();
     }
 
     fn prepended(&mut self, id: SessionId, added: usize) {
@@ -901,6 +948,11 @@ impl Core {
                 self.fetch(session, filter, wanted);
             }
             Command::LoadEarlier(session) => self.load_earlier(session),
+            Command::Copy {
+                session,
+                spans,
+                left_out,
+            } => self.copy(session, &spans, &left_out),
             Command::Scroll { session, view, to } => self.scroll(session, view, to),
             Command::FindHit {
                 session,
@@ -1104,6 +1156,7 @@ impl Core {
         view.update(&session.lines(), searching.from);
         session.view = Some(view);
         self.send_rows(id, Some(0));
+        release::freed_memory();
     }
 
     fn fetch(&mut self, id: SessionId, filter: Filter, wanted: Wanted) {
@@ -1117,6 +1170,25 @@ impl Core {
             session: id,
             filter,
             wanted,
+            data: Snapshot::from(session),
+        });
+    }
+
+    fn copy(&mut self, id: SessionId, spans: &[(LineId, LineId)], left_out: &[LineId]) {
+        if self.sessions.get(&id).is_some_and(|s| !s.loading_earlier) {
+            self.apply(id);
+        }
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let Some(view) = &session.view else {
+            return;
+        };
+        let (positions, total) = view.picked(&session.lines(), spans, left_out, search::COPY_LINES);
+        let _ = self.searches.send(Search::Copy {
+            session: id,
+            positions,
+            total,
             data: Snapshot::from(session),
         });
     }
@@ -1189,7 +1261,7 @@ impl Core {
             if let Some(source) = restart
                 && session.source(source).is_some_and(|r| r.dead)
             {
-                session.restart(source, &self.workspace, &mut self.spawner);
+                session.restart(source, &self.workspace, false, &mut self.spawner);
                 reset = true;
             }
             if reset {
@@ -1225,7 +1297,7 @@ impl Core {
             return;
         };
         if running.dead {
-            session.restart(source, &self.workspace, &mut self.spawner);
+            session.restart(source, &self.workspace, true, &mut self.spawner);
             let rows = session.reset_view();
             self.send_rows(id, rows);
         } else {
@@ -1408,7 +1480,7 @@ mod tests {
             },
             severity: None,
             message: "".into(),
-            fields: Vec::new(),
+            fields: Default::default(),
             raw: "".into(),
             fits: true,
         })
@@ -1445,7 +1517,7 @@ mod tests {
 
         fn arrive(&mut self, at: impl IntoIterator<Item = i64>) {
             let session = self.core.sessions.get_mut(&self.session).unwrap();
-            session.queue(at.into_iter().map(line).collect());
+            session.queue(at.into_iter().map(line).collect::<Vec<_>>());
             self.core.apply(self.session);
         }
 
@@ -1520,7 +1592,7 @@ mod tests {
     #[test]
     fn lines_that_move_many_rows_are_applied_less_often() {
         let mut session = Session::new(ProjectId(1), None, true);
-        session.queue((10..3_000).map(line).collect());
+        session.queue((10..3_000).map(line).collect::<Vec<_>>());
         session.take_pending();
         session.queue(vec![line(5_000)]);
         assert_eq!(apply_delay(&session), APPLY);

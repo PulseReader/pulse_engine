@@ -223,6 +223,52 @@ fn each_retry_waits_longer() {
 }
 
 #[test]
+fn connecting_again_says_why_it_failed_and_retrying_on_its_own_does_not() {
+    let mut servers = TestServers {
+        trusted: true,
+        ..Default::default()
+    };
+    servers.known = vec![TestServers::server("prod", SignIn::Agent)];
+    servers.files.append("/var/log/app.log", "1 INFO remote\n");
+    let add = remote(&servers);
+    let mut front = Front::start(parts(
+        &TestFiles::default(),
+        &servers,
+        &TestKeeper::default(),
+    ));
+    front.send(add);
+    front.open(UNMAPPED, true);
+    front.show(everything());
+    front.until_rows("the first line", |rows| shows(rows, "remote"));
+    let session = front.session;
+    let source = SourceId(1);
+    let told = |u: &Update| matches!(u, Update::ConnectFailed { .. });
+
+    servers.files.set_down(true);
+    front.wait("a retry", |u, _| retrying(u));
+    front.wait("a second retry", |u, _| retrying(u));
+    assert!(!front.seen.iter().any(told));
+
+    front.send(Command::TryNow { session, source });
+    let why = front.wait("the reason", |u, _| told(u));
+    assert!(matches!(why, Update::ConnectFailed { problem, .. } if !problem.what.is_empty()),);
+
+    front.send(Command::Disconnect { session, source });
+    front.wait("the disconnect", |u, _| {
+        matches!(
+            u,
+            Update::Status {
+                status: Status::Disconnected,
+                ..
+            }
+        )
+    });
+    front.seen.clear();
+    front.send(Command::TryNow { session, source });
+    front.wait("the reason after disconnecting", |u, _| told(u));
+}
+
+#[test]
 fn a_wrong_password_is_not_tried_again() {
     let mut servers = TestServers {
         password: "right".into(),
@@ -579,6 +625,35 @@ fn a_window_that_stops_listening_pauses_reading_but_not_commands() {
         .filter(|u| matches!(u, Update::Servers(_)))
         .count();
     assert_eq!(listed, 200);
+    assert!(files.bytes_read() >= text.len() as u64);
+}
+
+#[test]
+fn a_window_that_stops_listening_also_pauses_reading_a_large_file_in_parts() {
+    let files = TestFiles::default();
+    let mut text = String::new();
+    for n in 0..800_000 {
+        text.push_str(&format!("{n} INFO line number {n}\n"));
+    }
+    files.append("/l/big.log", &text);
+    let (mut front, _) = stage(&files);
+    front.add_loading(&["/l/big.log"], Load::Everything);
+    front.send(Command::Open {
+        request: 1,
+        project: UNMAPPED,
+        sources: None,
+        stream: false,
+    });
+    for _ in 0..200 {
+        front.send(Command::ListServers);
+    }
+    thread::sleep(Duration::from_millis(1500));
+    let read = files.bytes_read();
+    assert!(read < text.len() as u64 * 3 / 4, "{read} of {}", text.len());
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(files.bytes_read(), read);
+
+    front.wait("ready", |u, _| matches!(u, Update::Ready(_)));
     assert!(files.bytes_read() >= text.len() as u64);
 }
 

@@ -413,6 +413,7 @@ pub fn parts(files: &TestFiles, servers: &TestServers, keeper: &TestKeeper) -> P
         this_computer: Arc::new(files.clone()),
         servers: Arc::new(servers.clone()),
         formats: vec![Arc::new(TestFormat)],
+        zone: pulse_core::Clock::UTC,
         keeper: Box::new(keeper.clone()),
         diagnostics: None,
         window: usize::MAX,
