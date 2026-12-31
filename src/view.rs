@@ -128,7 +128,12 @@ impl View {
         self.hits = 0;
     }
 
-    fn show(&mut self, at: usize, mark: u16) -> bool {
+    fn show(&mut self, at: usize, mark: u16, unfit: bool) -> bool {
+        let mark = if self.filter.only_unfit && !unfit {
+            mark & !(SHOWN | HIT)
+        } else {
+            mark
+        };
         self.marks.push(mark);
         if mark == 0 {
             return false;
@@ -141,7 +146,14 @@ impl View {
         true
     }
 
+    fn passes_over(&self, sketch: &Sketch) -> bool {
+        !self.filter.only_unfit || sketch.unfit == 0
+    }
+
     fn sketch(&mut self, from: &Lines, at: usize, sketch: &Sketch) -> bool {
+        if !self.passes_over(sketch) {
+            return false;
+        }
         let range = self.filter.range;
         let (first, last) = (sketch.first.at, sketch.last.at);
         let outside = range.from > last || range.to.is_some_and(|to| to < first);
@@ -201,7 +213,7 @@ impl View {
                     .map_or(0, |group| group.1),
                 None => rest.next().unwrap_or(0),
             };
-            self.show(at + within, mark);
+            self.show(at + within, mark, false);
         }
         self.sketched.push((at, at + sketch.count));
         true
@@ -217,7 +229,7 @@ impl View {
         let Some(block) = sketch.block else {
             return false;
         };
-        if from.store.is_served(block) {
+        if from.store.is_served(block) || !self.passes_over(sketch) {
             return false;
         }
         let none = Matching::default();
@@ -244,7 +256,7 @@ impl View {
                     .judge_indexed(sketch.first, severity, from.levels)
                     .map_or(0, marked)
             });
-            self.show(at + within, mark);
+            self.show(at + within, mark, false);
         }
         self.sketched.push((at, at + sketch.count));
         true
@@ -254,6 +266,7 @@ impl View {
         let mut filter = self.filter.clone();
         filter.hidden_files.clear();
         filter.only_matches = false;
+        filter.only_unfit = false;
         let mut fields: Vec<String> = from.fields.iter().map(|name| name.to_string()).collect();
         fields.sort();
         Asked {
@@ -274,11 +287,12 @@ impl View {
         let Some(block) = sketch.block.filter(|block| from.store.is_served(*block)) else {
             return false;
         };
-        if from
-            .markers
-            .range(sketch.first..=sketch.last)
-            .next()
-            .is_some()
+        if !self.passes_over(sketch)
+            || from
+                .markers
+                .range(sketch.first..=sketch.last)
+                .next()
+                .is_some()
         {
             return false;
         }
@@ -296,7 +310,7 @@ impl View {
                 .as_ref()
                 .and_then(|marks| marks.get(within).copied())
                 .unwrap_or(0);
-            self.show(at + within, mark);
+            self.show(at + within, mark, false);
         }
         self.sketched.push((at, at + sketch.count));
         true
@@ -321,7 +335,8 @@ impl View {
     }
 
     fn take(&mut self, from: &Lines, at: usize, mark: u16, cursor: &mut Cursor) {
-        if self.show(at, mark)
+        let unfit = self.filter.only_unfit && mark != 0 && from.store.is_unfit(at, cursor);
+        if self.show(at, mark, unfit)
             && !from.markers.is_empty()
             && from
                 .markers
@@ -722,6 +737,7 @@ mod tests {
                 match_case: false,
                 regex: false,
                 only_matches: false,
+                only_unfit: false,
                 range: Selection::everything(i64::MIN),
                 hidden_files: Default::default(),
                 hidden_levels: [hidden.to_string()].into_iter().collect(),
@@ -762,7 +778,16 @@ mod tests {
         let text: String = times
             .map(|at| {
                 let level = ["debug", "info", "error"][at as usize % 3];
-                format!("{at} {level} request from worker{} k={}\n", at % 13, at % 7)
+                let trace = if source % 2 == 1 && at % 701 == 0 {
+                    "    continued on the next line\n"
+                } else {
+                    ""
+                };
+                format!(
+                    "{at} {level} request from worker{} k={}\n{trace}",
+                    at % 13,
+                    at % 7
+                )
             })
             .collect();
         let format: Arc<dyn Format> = Arc::new(TestFormat);
@@ -821,6 +846,17 @@ mod tests {
             .iter()
             .map(|line| matcher.judge(line, from.levels).map_or(0, marked))
             .collect();
+        let marks: Vec<u16> = marks
+            .into_iter()
+            .zip(lines)
+            .map(|(mark, line)| {
+                if filter.only_unfit && line.fits {
+                    mark & !(SHOWN | HIT)
+                } else {
+                    mark
+                }
+            })
+            .collect();
         let rows = marks
             .iter()
             .enumerate()
@@ -875,6 +911,7 @@ mod tests {
             match_case: false,
             regex: false,
             only_matches: false,
+            only_unfit: false,
             range: Selection::everything(i64::MIN),
             hidden_files: Default::default(),
             hidden_levels: Default::default(),
@@ -902,6 +939,11 @@ mod tests {
                 f.text = "worker2".into();
                 f.hidden_files = [hidden].into_iter().collect();
             }),
+            with(&|f| f.only_unfit = true),
+            with(&|f| {
+                f.text = "worker7".into();
+                f.only_unfit = true;
+            }),
         ]
     }
 
@@ -925,6 +967,7 @@ mod tests {
                 let mut held = (*line(n)).clone();
                 held.id.at = 20_000 + n as i64 * 9;
                 held.id.source = SourceId(9);
+                held.fits = n % 11 != 0;
                 Arc::new(held)
             })
             .collect();

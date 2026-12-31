@@ -17,7 +17,7 @@ A desktop window, a terminal UI and an MCP server all drive it the same way: sen
 pulse_engine = { git = "ssh://git@github.com/PulseReader/pulse_engine.git", branch = "main" }
 ```
 
-It depends on [pulse_core](https://github.com/PulseReader/pulse_core). It has no window, terminal or network code of its own. The caller supplies `Parts`: how to read this computer and servers, which log formats exist, and where settings are kept.
+It depends on [pulse_core](https://github.com/PulseReader/pulse_core). It has no window, terminal or network code of its own. The caller supplies `Parts`: how to read this computer, servers and cloud storage, which log formats exist, and where settings are kept.
 
 ```rust
 let engine = Engine::start(parts);
@@ -37,6 +37,8 @@ Searches run on their own thread. Until a new `Show` is answered, `Rows` for the
 For a `.gz`, `.bz2`, `.xz`, `.zst` or `.lz4` file, a `Reader` returns the unpacked bytes. If it can also read from any point, it says how long they are in `unpacked_size`, and only the lines asked for are read. Otherwise the whole file is read.
 
 The engine does not keep passwords. To remember them, wrap the servers in [pulse_ssh](https://github.com/PulseReader/pulse_ssh)'s `Remembering` before putting them in `Parts`.
+
+For cloud storage, put [pulse_cloud](https://github.com/PulseReader/pulse_cloud)'s `CloudClient` in `Parts::clouds`; it keeps access keys itself. `ConnectBucket` checks the sign-in, `Browse` lists a folder, `AddRemote` adds sets of files from it and `AddFolder` adds everything under it as one log. A bucket is saved once it connects, and `ForgetBucket` removes it when no project reads from it.
 
 `Change` edits projects and sources, and each change is saved through `Parts::keeper`; [pulse_settings](https://github.com/PulseReader/pulse_settings) is the one that saves to disk. A server is saved once `Connect` succeeds, unless it matches one already set up on the computer, and `ForgetServer` removes it. Once a second the engine asks the keeper whether another program has written, and if so sends the new `Workspace`.
 
@@ -66,7 +68,7 @@ An MCP server or script can open and search logs without changing anything:
 
 1. Wrap the settings in `ReadOnly`, so nothing is saved.
 2. Answer every `Update::Question` with `Answer::Cancel`, so no password is ever asked for. Saved passwords can still be used through `Remembering::without_saving`.
-3. Add files with `AddFiles` or `AddRemote`, then `Open` with `stream: false`.
+3. Add files with `AddFiles`, `AddRemote` or `AddFolder`, then `Open` with `stream: false`.
 4. Wait for `Ready`, then `Fetch`. A `Page` holds the matching lines, how many there are in total, and `next`, which is the `from` of the following page.
 
 ## Trying it without real logs

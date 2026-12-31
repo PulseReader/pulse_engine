@@ -403,7 +403,7 @@ fn a_server_asks_then_reads_and_reconnects() {
     };
     front.send(Command::AddRemote {
         project: UNMAPPED,
-        server: "prod".into(),
+        location: Location::Server("prod".into()),
         sets,
         load: Load::Everything,
     });
@@ -567,7 +567,7 @@ fn a_server_that_is_down_does_not_hold_up_the_session() {
     servers.files.set_down(true);
     front.send(Command::AddRemote {
         project: UNMAPPED,
-        server: "prod".into(),
+        location: Location::Server("prod".into()),
         sets: vec![pulse_core::FileSet {
             name: "app.log".into(),
             format: None,
@@ -773,7 +773,7 @@ fn two_server_projects() -> (Front, TestServers, ProjectId) {
     for (project, name) in [(UNMAPPED, "app.log"), (project, "other.log")] {
         front.send(Command::AddRemote {
             project,
-            server: "prod".into(),
+            location: Location::Server("prod".into()),
             sets: vec![pulse_core::FileSet {
                 name: name.into(),
                 format: None,

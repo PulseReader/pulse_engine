@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -9,8 +10,9 @@ use std::{
 };
 
 use pulse_core::{
-    Answer, Ask, FieldRole, FileInfo, FileSet, Format, Keeper, Millis, Parsed, ParsedField, Place,
-    Problem, ProblemKind, Question, Reader, Secret, Server, Servers, SignIn, Workspace, base_name,
+    Access, Answer, Ask, Bucket, Clouds, EVERY_FILE, FieldRole, FileInfo, FileSet, Format, Keeper,
+    Listed, Millis, Parsed, ParsedField, Place, Problem, ProblemKind, Question, Reader, Secret,
+    Server, Servers, SignIn, Workspace, base_name,
 };
 
 use crate::{Parts, connect::lock};
@@ -215,6 +217,30 @@ impl TestFiles {
             .collect())
     }
 
+    fn under(&self, folder: &str) -> Result<Vec<FileInfo>, Problem> {
+        let prefix = match folder {
+            "" => String::new(),
+            folder => format!("{folder}/"),
+        };
+        let disk = lock(&self.0);
+        if disk.down {
+            return Err(lost());
+        }
+        Ok(disk
+            .files
+            .iter()
+            .filter_map(|(path, file)| Some((path.strip_prefix(&prefix)?, path, file)))
+            .map(|(name, path, file)| FileInfo {
+                name: name.into(),
+                path: path.clone(),
+                size: file.shown_size.unwrap_or(file.bytes.len() as u64),
+                modified: Some(file.modified),
+                identity: (!disk.anonymous).then_some(file.identity),
+                can_read: file.readable,
+            })
+            .collect())
+    }
+
     fn read_at(&self, info: &FileInfo, from: u64, into: &mut [u8]) -> Result<usize, Problem> {
         let mut disk = lock(&self.0);
         if disk.down {
@@ -280,6 +306,120 @@ impl Place for TestFiles {
             files: self.clone(),
             folder: folder.into(),
             name: set.name.clone(),
+        }))
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct TestClouds {
+    pub files: TestFiles,
+    pub secret: String,
+    pub connections: Arc<AtomicUsize>,
+    pub forgotten: Arc<Mutex<Vec<String>>>,
+}
+
+impl Clouds for TestClouds {
+    fn connect(&self, bucket: &Bucket, ask: &dyn Ask) -> Result<Arc<dyn Place>, Problem> {
+        self.files.folder("")?;
+        if let Access::Key(id) = &bucket.access {
+            let answer = ask.ask(Question::SecretKey {
+                bucket: bucket.name.clone(),
+                id: id.clone(),
+            });
+            let Some(Answer::Secret(secret)) = answer else {
+                return Err(refused());
+            };
+            if secret.reveal() != Secret::new(self.secret.clone()).reveal() {
+                return Err(refused());
+            }
+        }
+        self.connections.fetch_add(1, Ordering::Relaxed);
+        Ok(Arc::new(TestBucket(self.files.clone())))
+    }
+
+    fn forget(&self, bucket: &Bucket) -> Result<(), Problem> {
+        lock(&self.forgotten).push(bucket.name.clone());
+        Ok(())
+    }
+}
+
+struct TestBucket(TestFiles);
+
+fn keyed(mut files: Vec<FileInfo>) -> Vec<FileInfo> {
+    for file in &mut files {
+        let mut hasher = DefaultHasher::new();
+        file.path.hash(&mut hasher);
+        file.identity = Some(hasher.finish());
+    }
+    files
+}
+
+struct TestBucketReader {
+    files: TestFiles,
+    folder: String,
+    set: String,
+}
+
+impl Reader for TestBucketReader {
+    fn files(&mut self) -> Result<Vec<FileInfo>, Problem> {
+        let mut files = keyed(self.files.under(&self.folder)?);
+        if self.set != EVERY_FILE {
+            files.retain(|file| !file.name.contains('/') && base_name(&file.name) == self.set);
+        }
+        Ok(files)
+    }
+
+    fn read(&mut self, file: &FileInfo, from: u64, into: &mut [u8]) -> Result<usize, Problem> {
+        let stored = FileInfo {
+            identity: None,
+            ..file.clone()
+        };
+        self.files.read_at(&stored, from, into)
+    }
+
+    fn wait(&mut self, longest: Duration) {
+        thread::sleep(longest.min(Duration::from_millis(5)));
+    }
+
+    fn unpacked_size(&mut self, file: &FileInfo) -> Result<Option<u64>, Problem> {
+        self.files.unpacked_size(&file.path)
+    }
+}
+
+impl Place for TestBucket {
+    fn list(&self, folder: &str) -> Result<Vec<FileInfo>, Problem> {
+        Ok(self.browse(folder)?.files)
+    }
+
+    fn reader(&self, set: &FileSet) -> Result<Box<dyn Reader>, Problem> {
+        let folder = set.files.first().map_or("", |file| split(&file.path).0);
+        self.reader_in(folder, set)
+    }
+
+    fn browse(&self, folder: &str) -> Result<Listed, Problem> {
+        let (below, files): (Vec<_>, Vec<_>) = keyed(self.0.under(folder)?)
+            .into_iter()
+            .partition(|file| file.name.contains('/'));
+        let folders: BTreeSet<String> = below
+            .iter()
+            .filter_map(|file| file.name.split_once('/'))
+            .map(|(name, _)| name.to_string())
+            .collect();
+        Ok(Listed {
+            folders: folders.into_iter().collect(),
+            files,
+        })
+    }
+
+    fn list_all(&self, folder: &str) -> Result<Vec<FileInfo>, Problem> {
+        Ok(keyed(self.0.under(folder)?))
+    }
+
+    fn reader_in(&self, folder: &str, set: &FileSet) -> Result<Box<dyn Reader>, Problem> {
+        Ok(Box::new(TestBucketReader {
+            files: self.0.clone(),
+            folder: folder.into(),
+            set: set.name.clone(),
         }))
     }
 }
@@ -412,6 +552,7 @@ pub fn parts(files: &TestFiles, servers: &TestServers, keeper: &TestKeeper) -> P
     Parts {
         this_computer: Arc::new(files.clone()),
         servers: Arc::new(servers.clone()),
+        clouds: Arc::new(TestClouds::default()),
         formats: vec![Arc::new(TestFormat)],
         zone: pulse_core::Clock::UTC,
         keeper: Box::new(keeper.clone()),
