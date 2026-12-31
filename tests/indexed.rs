@@ -158,7 +158,22 @@ fn filters() -> Vec<(&'static str, Filter)> {
         ("level query", filter("level>=error")),
         ("a field and a level", filter("status=500 level=error")),
         ("a field and a word", filter("status>=450 event 11")),
+        ("unfit", unfit(&[], "")),
+        ("unfit and no errors", unfit(&["error"], "")),
+        ("unfit and a word", unfit(&[], "handler")),
     ]
+}
+
+fn unfit(hidden: &[&str], text: &str) -> Filter {
+    Filter {
+        only_unfit: true,
+        hidden_levels: LevelSet::default()
+            .iter()
+            .filter(|level| hidden.iter().any(|n| level.name.eq_ignore_ascii_case(n)))
+            .map(|level| level.name.to_string())
+            .collect(),
+        ..filter(text)
+    }
 }
 
 fn same(real: &mut Front, memory: &mut Front) {
@@ -217,6 +232,11 @@ fn a_large_file_read_in_full_shows_the_same_lines_as_a_copied_one() {
             shown(&mut memory, filter),
             "{name}"
         );
+    }
+    let traces = text.matches("    at handler").count();
+    for front in [&mut real, &mut memory] {
+        assert_eq!(page(front, unfit(&[], ""), None).1, traces);
+        assert_eq!(page(front, unfit(&["error"], ""), None).1, 0);
     }
 }
 

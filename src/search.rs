@@ -224,6 +224,7 @@ pub fn everything() -> Filter {
         match_case: false,
         regex: false,
         only_matches: false,
+        only_unfit: false,
         range: Selection::everything(i64::MIN),
         hidden_files: Default::default(),
         hidden_levels: Default::default(),

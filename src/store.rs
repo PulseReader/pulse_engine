@@ -551,6 +551,7 @@ struct Sealed {
     count: usize,
     at: u64,
     held: Arc<[Held]>,
+    unfit: usize,
     indexed: Option<Arc<Indexed>>,
 }
 
@@ -600,6 +601,7 @@ pub(crate) struct Sketch<'a> {
     pub last: LineId,
     pub held: &'a [Held],
     pub listed: &'a [Listed],
+    pub unfit: usize,
 }
 
 fn spread(held: Held, together: &impl Fn(Millis, Millis) -> bool, with: &mut impl FnMut(Held)) {
@@ -894,6 +896,7 @@ impl Store {
             last: chunk.end,
             held: &chunk.held,
             listed: &indexed.listed,
+            unfit: chunk.unfit,
         })
     }
 
@@ -1049,6 +1052,7 @@ impl Store {
                 slices: held.clone(),
             })),
             held: held.into(),
+            unfit: 0,
         });
         self.renumber(from);
         Ok(Some(self.sealed[from].start))
@@ -1067,6 +1071,21 @@ impl Store {
             self.tail = Arc::new(held);
             Arc::make_mut(&mut self.sealed).pop();
         }
+    }
+
+    fn unfit(&self, entry: Entry) -> bool {
+        !entry.fits
+            && entry
+                .block()
+                .is_none_or(|(block, index)| index != NOWHERE && !self.is_served(block))
+    }
+
+    pub fn is_unfit(&self, at: usize, cursor: &mut Cursor) -> bool {
+        if at < self.sealed_len() && self.sealed[self.chunk_of(at)].unfit == 0 {
+            return false;
+        }
+        let entry = self.entry_with(at, cursor);
+        self.unfit(entry)
     }
 
     fn chunk_of(&self, at: usize) -> usize {
@@ -1455,6 +1474,7 @@ impl Store {
                 count: piece.len(),
                 at,
                 held: tallied(piece),
+                unfit: piece.iter().filter(|entry| self.unfit(**entry)).count(),
                 indexed,
             });
         }
