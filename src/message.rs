@@ -1,8 +1,9 @@
 use std::{path::PathBuf, sync::Arc};
 
 use pulse_core::{
-    Answer, Change, Counts, FileId, FileSet, Filter, Line, LineId, Load, Location, Overview,
-    Problem, ProjectId, Question, Row, Sample, Server, SessionId, SourceId, Status, Workspace,
+    Answer, Bucket, Change, Counts, FileId, FileSet, Filter, Line, LineId, Load, Location,
+    Overview, Problem, ProjectId, Question, Row, Sample, Server, SessionId, SourceId, Status,
+    Workspace,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,14 +71,21 @@ pub enum Command {
     },
     ListServers,
     Connect(Server),
+    ConnectBucket(Bucket),
     Browse {
         location: Location,
         folder: String,
     },
     AddRemote {
         project: ProjectId,
-        server: String,
+        location: Location,
         sets: Vec<FileSet>,
+        load: Load,
+    },
+    AddFolder {
+        project: ProjectId,
+        location: Location,
+        folder: String,
         load: Load,
     },
     Follow {
@@ -173,8 +181,11 @@ pub enum Update {
     },
     Servers(Vec<Server>),
     Connected(String),
+    BucketConnected(String),
     Folder {
         location: Location,
+        folder: String,
+        folders: Vec<String>,
         sets: Vec<FileSet>,
     },
     Question {

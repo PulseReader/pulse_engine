@@ -11,11 +11,11 @@ use std::{
 };
 
 use pulse_core::{
-    Assembler, BlockAt, CUSTOM_PATTERN, Cutter, Days, FieldRole, FileId, FileInfo, FileSet, Format,
-    Formats, INDEX_OVER, IndexRequest, Line, LineId, Load, Location, Millis, Offer, ParsedField,
-    PatternFormat, Piece, Place, Problem, ProblemKind, Reader, Source, Splitter, Status, age,
-    dated, first_number, group_files, leading_clock, live_file, rotation, unpacked_name,
-    without_codes,
+    Assembler, BlockAt, CUSTOM_PATTERN, Cutter, Days, EVERY_FILE, FieldRole, FileId, FileInfo,
+    FileSet, Format, Formats, INDEX_OVER, IndexRequest, Line, LineId, Load, Location, Millis,
+    Offer, ParsedField, PatternFormat, Piece, Place, Problem, ProblemKind, Reader, Source,
+    Splitter, Status, age, dated, every_file, first_number, group_files, leading_clock, live_file,
+    rotation, unpacked_name, without_codes,
 };
 
 use rayon::prelude::*;
@@ -44,6 +44,8 @@ const WAIT: Duration = Duration::from_millis(200);
 const GONE: Duration = Duration::from_secs(2);
 const LONGEST_RETRY: u64 = 60;
 const SHOWN_EVERY: Duration = Duration::from_secs(1);
+const MOST_FILES: usize = 5_000;
+const ADDED_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(crate) struct Control {
@@ -142,6 +144,15 @@ struct State {
     told_missing: bool,
     indexed: bool,
     reload: bool,
+    every: Every,
+}
+
+#[derive(Default)]
+struct Every {
+    seen: HashMap<String, FileInfo>,
+    read: HashMap<String, Tracked>,
+    newest: u32,
+    checked: Option<Instant>,
 }
 
 fn longer(delay: u64) -> u64 {
@@ -524,10 +535,31 @@ impl Job {
         });
     }
 
+    fn every(&self) -> bool {
+        self.source.name == EVERY_FILE
+    }
+
     fn listing(&self, files: Vec<FileInfo>) -> Option<FileSet> {
+        if self.every() {
+            return (!files.is_empty()).then(|| every_file(files));
+        }
         group_files(files)
             .into_iter()
             .find(|set| set.name == self.source.name)
+    }
+
+    fn nothing_there(&self) -> Problem {
+        let folder = &self.source.folder;
+        let what = match (self.every(), folder.is_empty()) {
+            (true, true) => "No log files are in the bucket.".into(),
+            (true, false) => format!("No log files are in {folder}."),
+            (false, _) => format!("{} isn’t in {folder}.", self.source.name),
+        };
+        Problem::new(
+            ProblemKind::NotFound,
+            what,
+            "Check that the file still exists.",
+        )
     }
 
     fn attempt(
@@ -541,16 +573,13 @@ impl Job {
         let place = used
             .insert(self.connections.place(&self.source.location)?)
             .clone();
-        let set = self
-            .listing(place.list(&self.source.folder)?)
-            .ok_or_else(|| {
-                Problem::new(
-                    ProblemKind::NotFound,
-                    format!("{} isn’t in {}.", self.source.name, self.source.folder),
-                    "Check that the file still exists.",
-                )
-            })?;
-        let mut reader = place.reader(&set)?;
+        let files = if self.every() {
+            place.list_all(&self.source.folder)?
+        } else {
+            place.list(&self.source.folder)?
+        };
+        let set = self.listing(files).ok_or_else(|| self.nothing_there())?;
+        let mut reader = place.reader_in(&self.source.folder, &set)?;
         if state.is_none() {
             self.status(Status::Loading);
             *state = Some(self.load(reader.as_mut(), &set)?);
@@ -665,9 +694,20 @@ impl Job {
 
     fn load(&self, reader: &mut dyn Reader, set: &FileSet) -> Result<State, Problem> {
         let formats = self.pick_format(reader, set)?;
-        let count = set.files.len() as u32;
-        let numbered: Vec<_> = set
-            .files
+        let skipped = set.files.len().saturating_sub(MOST_FILES);
+        if skipped > 0 {
+            self.send(FromReader::Problem(Problem::new(
+                ProblemKind::Unreadable,
+                format!(
+                    "Only the newest {MOST_FILES} of {} files are read.",
+                    set.files.len()
+                ),
+                "Open a folder further down to see the older ones.",
+            )));
+        }
+        let files = &set.files[skipped..];
+        let count = files.len() as u32;
+        let numbered: Vec<_> = files
             .iter()
             .enumerate()
             .map(|(ix, file)| (FileId::NEWEST + 1 + ix as u32 - count, file.clone()))
@@ -775,8 +815,19 @@ impl Job {
             told_missing: false,
             indexed: false,
             reload: false,
+            every: Every::default(),
         };
-        if let Some((_, file, start, _)) = plan.last() {
+        if self.every() {
+            state.every.newest = state.current.number;
+            state.every.seen = set
+                .files
+                .iter()
+                .map(|file| (file.path.clone(), file.clone()))
+                .collect();
+        }
+        if !self.every()
+            && let Some((_, file, start, _)) = plan.last()
+        {
             let earlier = &state.older;
             self.join_to_earlier(
                 reader,
@@ -795,6 +846,9 @@ impl Job {
                 if let Some(end) = served {
                     state.current.splitter = Splitter::at(end);
                 }
+                if self.every() {
+                    state.assembler.forget_parent();
+                }
                 self.read_current(reader, &mut state)?;
                 continue;
             }
@@ -802,8 +856,14 @@ impl Job {
                 continue;
             }
             let mut splitter = Splitter::at(start);
+            if self.every() {
+                state.assembler.forget_parent();
+            }
             match self.read_range(reader, &mut state, &file, number, &mut splitter, None) {
-                Ok(last) => state.current.last = last.or(state.current.last),
+                Ok(last) => {
+                    state.current.last = last.or(state.current.last);
+                    self.remember(reader, &mut state, &file, number, splitter)?;
+                }
                 Err(problem) if problem.kind.can_retry() || self.control.cancelled() => {
                     return Err(problem);
                 }
@@ -987,7 +1047,7 @@ impl Job {
     }
 
     fn turn(&self) -> Result<Option<Turn>, Problem> {
-        if self.source.location != Location::ThisComputer {
+        if matches!(self.source.location, Location::Server(_)) {
             return Ok(None);
         }
         match self.turns.take(|| self.control.cancelled()) {
@@ -1014,7 +1074,7 @@ impl Job {
         } else {
             file.size
         };
-        self.source.location == Location::ThisComputer
+        !matches!(self.source.location, Location::Server(_))
             && end.unwrap_or(size).saturating_sub(from) >= LARGE
     }
 
@@ -1343,6 +1403,9 @@ impl Job {
     }
 
     fn poll(&self, reader: &mut dyn Reader, state: &mut State) -> Result<(), Problem> {
+        if self.every() {
+            return self.follow_added(reader, state);
+        }
         let set = self.listing(reader.files()?);
         let found = set.as_ref().and_then(|set| {
             let newest = live_file(&set.files, &self.source.name)?;
@@ -1398,6 +1461,166 @@ impl Job {
             return Ok(());
         };
         self.rotate(reader, state, &set, newest.clone())
+    }
+
+    fn follow_added(&self, reader: &mut dyn Reader, state: &mut State) -> Result<(), Problem> {
+        if state
+            .every
+            .checked
+            .is_some_and(|checked| checked.elapsed() < ADDED_EVERY)
+        {
+            return Ok(());
+        }
+        state.every.checked = Some(Instant::now());
+        let mut files = reader.files()?;
+        files.retain(|file| state.every.seen.get(&file.path) != Some(file));
+        if files.is_empty() {
+            return Ok(());
+        }
+        for file in every_file(files).files {
+            self.control.check()?;
+            let before = state.every.seen.get(&file.path).cloned();
+            match self.take_in(reader, state, &file, before) {
+                Ok(()) => {}
+                Err(problem) if problem.kind.can_retry() || self.control.cancelled() => {
+                    return Err(problem);
+                }
+                Err(problem) => self.send(FromReader::Problem(problem)),
+            }
+            state.every.seen.insert(file.path.clone(), file);
+        }
+        self.flush(state);
+        Ok(())
+    }
+
+    fn take_in(
+        &self,
+        reader: &mut dyn Reader,
+        state: &mut State,
+        file: &FileInfo,
+        before: Option<FileInfo>,
+    ) -> Result<(), Problem> {
+        if state.assembler.is_undecided() && state.current.last.is_none() && file.size > 0 {
+            let alone = every_file(vec![file.clone()]);
+            state.assembler = self.assembler(self.pick_format(reader, &alone)?);
+        }
+        if let Some(before) = before {
+            if compressed(&file.name) {
+                if before.size == file.size {
+                    return Ok(());
+                }
+            } else if self.read_on(reader, state, file, &before)? {
+                return Ok(());
+            }
+        }
+        let next = self.another(state, file, 0);
+        self.switch_to(state, next);
+        state.assembler.forget_parent();
+        self.read_current(reader, state)?;
+        if compressed(&file.name) {
+            self.finish_current(state);
+        }
+        Ok(())
+    }
+
+    fn read_on(
+        &self,
+        reader: &mut dyn Reader,
+        state: &mut State,
+        file: &FileInfo,
+        before: &FileInfo,
+    ) -> Result<bool, Problem> {
+        if state.current.info.path != file.path {
+            let tracked = match state.every.read.remove(&file.path) {
+                Some(tracked) => tracked,
+                None => {
+                    let older = state.older.iter_mut().find(|o| o.info.path == file.path);
+                    match older {
+                        Some(older) => {
+                            older.end.get_or_insert(before.size);
+                            Tracked {
+                                number: older.number,
+                                info: before.clone(),
+                                head: Vec::new(),
+                                splitter: Splitter::at(before.size),
+                                last: None,
+                                tail: None,
+                                grew_at: Instant::now(),
+                            }
+                        }
+                        None => self.another(state, file, before.size),
+                    }
+                }
+            };
+            self.switch_to(state, tracked);
+            state.assembler.forget_parent();
+        }
+        let current = &state.current;
+        if file.size < current.splitter.position()
+            || (!current.head.is_empty() && !head(reader, file)?.starts_with(&current.head))
+        {
+            return Ok(false);
+        }
+        state.current.info = file.clone();
+        if file.size > state.current.splitter.position() {
+            self.read_current(reader, state)?;
+        }
+        Ok(true)
+    }
+
+    fn another(&self, state: &mut State, file: &FileInfo, from: u64) -> Tracked {
+        state.every.newest += 1;
+        self.send(FromReader::File {
+            number: state.every.newest,
+            name: file.name.clone(),
+        });
+        Tracked {
+            number: state.every.newest,
+            info: file.clone(),
+            head: Vec::new(),
+            splitter: Splitter::at(from),
+            last: None,
+            tail: None,
+            grew_at: Instant::now(),
+        }
+    }
+
+    fn switch_to(&self, state: &mut State, next: Tracked) {
+        self.show_tail(state);
+        let mut before = std::mem::replace(&mut state.current, next);
+        state.current.last = state.current.last.or(before.last);
+        if before.info.path != state.current.info.path && !compressed(&before.info.name) {
+            before.last = None;
+            state.every.read.insert(before.info.path.clone(), before);
+        }
+    }
+
+    fn remember(
+        &self,
+        reader: &mut dyn Reader,
+        state: &mut State,
+        file: &FileInfo,
+        number: u32,
+        splitter: Splitter,
+    ) -> Result<(), Problem> {
+        if !self.every()
+            || compressed(&file.name)
+            || file.path == state.current.info.path
+            || state.every.read.contains_key(&file.path)
+        {
+            return Ok(());
+        }
+        let tracked = Tracked {
+            number,
+            head: head(reader, file)?,
+            info: file.clone(),
+            splitter,
+            last: None,
+            tail: None,
+            grew_at: Instant::now(),
+        };
+        state.every.read.insert(file.path.clone(), tracked);
+        Ok(())
     }
 
     fn missing(&self, state: &mut State) {
@@ -1599,7 +1822,7 @@ impl Job {
             let mut splitter = Splitter::at(start);
             let number = older.number;
             state.assembler.forget_parent();
-            if start == 0 {
+            if start == 0 && !self.every() {
                 let rotations = state.rotations;
                 self.join_to_earlier(
                     reader,
@@ -1615,6 +1838,7 @@ impl Job {
                 state.older.push(older);
                 return Err(problem);
             }
+            self.remember(reader, state, &file, number, splitter)?;
             if start > 0 {
                 older.end = Some(start);
                 state.older.push(older);
@@ -1631,7 +1855,7 @@ mod tests {
     use super::*;
     use crate::{
         store::{Cursor, Store},
-        testing::{TestFiles, TestFormat, TestServers},
+        testing::{TestClouds, TestFiles, TestFormat, TestServers},
     };
 
     struct ClockOnly;
@@ -1685,6 +1909,7 @@ mod tests {
             connections: Arc::new(Connections::new(
                 Arc::new(files.clone()),
                 servers,
+                Arc::new(TestClouds::default()),
                 events.clone(),
             )),
             control: Arc::default(),

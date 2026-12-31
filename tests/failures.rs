@@ -33,7 +33,7 @@ impl Format for Fragile {
 fn remote(servers: &TestServers) -> Command {
     Command::AddRemote {
         project: UNMAPPED,
-        server: "prod".into(),
+        location: Location::Server("prod".into()),
         sets: group_files(servers.files.list("/var/log").unwrap()),
         load: Load::Everything,
     }

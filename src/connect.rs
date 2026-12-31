@@ -7,7 +7,9 @@ use std::{
     },
 };
 
-use pulse_core::{Answer, Ask, Location, Place, Problem, ProblemKind, Question, Server, Servers};
+use pulse_core::{
+    Answer, Ask, Bucket, Clouds, Location, Place, Problem, ProblemKind, Question, Server, Servers,
+};
 
 use crate::{Update, engine::Event};
 
@@ -26,8 +28,10 @@ struct Held {
 pub(crate) struct Connections {
     this_computer: Arc<dyn Place>,
     servers: Arc<dyn Servers>,
+    clouds: Arc<dyn Clouds>,
     added: Mutex<HashMap<String, Server>>,
-    open: Mutex<HashMap<String, Arc<Slot>>>,
+    buckets: Mutex<HashMap<String, Bucket>>,
+    open: Mutex<HashMap<Location, Arc<Slot>>>,
     events: mpsc::Sender<Event>,
 }
 
@@ -39,12 +43,15 @@ impl Connections {
     pub fn new(
         this_computer: Arc<dyn Place>,
         servers: Arc<dyn Servers>,
+        clouds: Arc<dyn Clouds>,
         events: mpsc::Sender<Event>,
     ) -> Self {
         Self {
             this_computer,
             servers,
+            clouds,
             added: Mutex::default(),
+            buckets: Mutex::default(),
             open: Mutex::default(),
             events,
         }
@@ -80,7 +87,7 @@ impl Connections {
         for gone in old {
             if new.iter().all(|server| server.name != gone.name) {
                 lock(&self.added).remove(&gone.name);
-                lock(&self.open).remove(&gone.name);
+                self.close(&Location::Server(gone.name.clone()));
             }
         }
         for server in new {
@@ -90,20 +97,88 @@ impl Connections {
         }
     }
 
-    pub fn close(&self, name: &str) {
-        lock(&self.open).remove(name);
+    pub fn replace_buckets(&self, old: &[Bucket], new: &[Bucket]) {
+        for gone in old {
+            if new.iter().all(|bucket| bucket.name != gone.name) {
+                lock(&self.buckets).remove(&gone.name);
+                self.close(&Location::Cloud(gone.name.clone()));
+            }
+        }
+        for bucket in new {
+            if !old.contains(bucket) {
+                self.add_bucket(bucket.clone());
+            }
+        }
+    }
+
+    pub fn close(&self, location: &Location) {
+        lock(&self.open).remove(location);
     }
 
     pub fn add(&self, server: Server) {
-        lock(&self.open).remove(&server.name);
+        self.close(&Location::Server(server.name.clone()));
         lock(&self.added).insert(server.name.clone(), server);
     }
 
-    pub fn place(&self, location: &Location) -> Result<Arc<dyn Place>, Problem> {
-        let Location::Server(name) = location else {
-            return Ok(self.this_computer.clone());
+    pub fn add_bucket(&self, bucket: Bucket) {
+        let location = Location::Cloud(bucket.name.clone());
+        let held = lock(&self.buckets).insert(bucket.name.clone(), bucket.clone());
+        if held.is_some_and(|held| held != bucket) {
+            self.close(&location);
+        }
+    }
+
+    pub fn bucket(&self, name: &str) -> Option<Bucket> {
+        lock(&self.buckets).get(name).cloned()
+    }
+
+    pub fn forget_bucket(&self, bucket: &Bucket) -> Result<(), Problem> {
+        self.replace_buckets(std::slice::from_ref(bucket), &[]);
+        self.clouds.forget(bucket)
+    }
+
+    fn connect(&self, location: &Location) -> Result<Arc<dyn Place>, Problem> {
+        let asking = Asking {
+            connections: self,
+            location,
         };
-        let slot = lock(&self.open).entry(name.clone()).or_default().clone();
+        match location {
+            Location::ThisComputer => Ok(self.this_computer.clone()),
+            Location::Server(name) => {
+                let server = self
+                    .known()
+                    .into_iter()
+                    .find(|server| server.name == *name)
+                    .ok_or_else(|| {
+                        Problem::new(
+                            ProblemKind::NotFound,
+                            format!("No server is called {name}."),
+                            "Add it again.",
+                        )
+                    })?;
+                self.servers.connect(&server, &asking)
+            }
+            Location::Cloud(name) => {
+                let bucket = self.bucket(name).ok_or_else(|| {
+                    Problem::new(
+                        ProblemKind::NotFound,
+                        format!("No bucket is saved as {name}."),
+                        "Add it again.",
+                    )
+                })?;
+                self.clouds.connect(&bucket, &asking)
+            }
+        }
+    }
+
+    pub fn place(&self, location: &Location) -> Result<Arc<dyn Place>, Problem> {
+        if *location == Location::ThisComputer {
+            return Ok(self.this_computer.clone());
+        }
+        let slot = lock(&self.open)
+            .entry(location.clone())
+            .or_default()
+            .clone();
         let finished = slot.finished.load(Ordering::SeqCst);
         let mut held = lock(&slot.held);
         if let Some(place) = &held.place {
@@ -114,22 +189,7 @@ impl Connections {
         {
             return Err(problem.clone());
         }
-        let server = self
-            .known()
-            .into_iter()
-            .find(|server| server.name == *name)
-            .ok_or_else(|| {
-                Problem::new(
-                    ProblemKind::NotFound,
-                    format!("No server is called {name}."),
-                    "Add it again.",
-                )
-            })?;
-        let asking = Asking {
-            connections: self,
-            server: name,
-        };
-        let result = self.servers.connect(&server, &asking);
+        let result = self.connect(location);
         let attempt = slot.finished.fetch_add(1, Ordering::SeqCst) + 1;
         held.place = result.as_ref().ok().cloned();
         held.failed = result
@@ -140,10 +200,7 @@ impl Connections {
     }
 
     pub fn forget(&self, location: &Location, failed: &Arc<dyn Place>) {
-        let Location::Server(name) = location else {
-            return;
-        };
-        let Some(slot) = lock(&self.open).get(name).cloned() else {
+        let Some(slot) = lock(&self.open).get(location).cloned() else {
             return;
         };
         let mut held = lock(&slot.held);
@@ -159,14 +216,14 @@ impl Connections {
 
 struct Asking<'a> {
     connections: &'a Connections,
-    server: &'a str,
+    location: &'a Location,
 }
 
 impl Ask for Asking<'_> {
     fn ask(&self, question: Question) -> Option<Answer> {
         let (reply, answer) = mpsc::channel();
         let event = Event::Question {
-            server: self.server.into(),
+            location: self.location.clone(),
             question,
             reply,
         };

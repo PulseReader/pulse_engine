@@ -12,9 +12,9 @@ use std::{
 };
 
 use pulse_core::{
-    Answer, CUSTOM_PATTERN, Change, FileInfo, FileSet, Filter, Format, Keeper, LineId, Load,
-    Location, PatternFormat, Problem, ProblemKind, Project, ProjectId, Question, Sample, SessionId,
-    Source, SourceId, Status, Workspace, base_name, group_files,
+    Answer, CUSTOM_PATTERN, Change, EVERY_FILE, FileInfo, FileSet, Filter, Format, Keeper, LineId,
+    Load, Location, PatternFormat, Problem, ProblemKind, Project, ProjectId, Question, Sample,
+    SessionId, Source, SourceId, Status, Workspace, base_name, group_files,
 };
 
 use crate::{
@@ -44,13 +44,13 @@ pub(crate) enum Event {
         message: FromReader,
     },
     Question {
-        server: String,
+        location: Location,
         question: Question,
         reply: mpsc::Sender<Answer>,
     },
     Tell(Update),
     Done {
-        server: Option<String>,
+        location: Option<Location>,
         update: Update,
     },
     Searched {
@@ -146,9 +146,9 @@ struct Core {
     past: Option<Past>,
     sessions: BTreeMap<SessionId, Session>,
     opened: u64,
-    questions: HashMap<u64, (String, mpsc::Sender<Answer>)>,
+    questions: HashMap<u64, (Location, mpsc::Sender<Answer>)>,
     asked: u64,
-    busy: HashMap<String, usize>,
+    busy: HashMap<Location, usize>,
     updates: async_channel::Sender<Update>,
     shows: Shows,
     gone: bool,
@@ -166,6 +166,7 @@ impl Core {
         let connections = Arc::new(Connections::new(
             parts.this_computer,
             parts.servers,
+            parts.clouds,
             events.clone(),
         ));
         Self {
@@ -213,6 +214,9 @@ impl Core {
         self.spawner
             .connections
             .replace(&[], &self.workspace.servers);
+        self.spawner
+            .connections
+            .replace_buckets(&[], &self.workspace.buckets);
         self.workspace.settle();
         self.send_workspace();
         let mut queued = VecDeque::new();
@@ -275,13 +279,13 @@ impl Core {
             } => self.searched(session, ticket, *view),
             Event::Reader { epoch, message } => self.reader_message(epoch, message),
             Event::Question {
-                server,
+                location,
                 question,
                 reply,
             } => {
-                if self.wanted(&server) {
+                if self.wanted(&location) {
                     self.asked += 1;
-                    self.questions.insert(self.asked, (server, reply));
+                    self.questions.insert(self.asked, (location, reply));
                     self.send(Update::Question {
                         id: self.asked,
                         question,
@@ -289,17 +293,19 @@ impl Core {
                 }
             }
             Event::Tell(update) => self.send(update),
-            Event::Done { server, update } => {
-                if let Some(server) = server
-                    && let Some(count) = self.busy.get_mut(&server)
+            Event::Done { location, update } => {
+                if let Some(location) = location
+                    && let Some(count) = self.busy.get_mut(&location)
                 {
                     *count -= 1;
                     if *count == 0 {
-                        self.busy.remove(&server);
+                        self.busy.remove(&location);
                     }
                 }
-                if let Update::Connected(name) = &update {
-                    self.keep_server(name);
+                match &update {
+                    Update::Connected(name) => self.keep_server(name),
+                    Update::BucketConnected(name) => self.keep_bucket(name),
+                    _ => {}
                 }
                 self.send(update);
             }
@@ -322,6 +328,19 @@ impl Core {
                 Some(at) => servers[at] = server,
                 None => servers.push(server),
             }
+        }
+        self.changed();
+    }
+
+    fn keep_bucket(&mut self, name: &str) {
+        let Some(bucket) = self.spawner.connections.bucket(name) else {
+            return;
+        };
+        let buckets = &mut self.workspace.buckets;
+        match buckets.iter_mut().find(|held| held.name == name) {
+            Some(held) if *held == bucket => return,
+            Some(held) => *held = bucket,
+            None => buckets.push(bucket),
         }
         self.changed();
     }
@@ -362,6 +381,9 @@ impl Core {
                 self.spawner
                     .connections
                     .replace(&self.workspace.servers, &workspace.servers);
+                self.spawner
+                    .connections
+                    .replace_buckets(&self.workspace.buckets, &workspace.buckets);
                 let mut edited = workspace.clone();
                 edited.keep_activity(&self.workspace);
                 if edited != self.workspace {
@@ -379,13 +401,13 @@ impl Core {
         }
     }
 
-    fn wanted(&self, server: &str) -> bool {
-        self.busy.contains_key(server)
+    fn wanted(&self, location: &Location) -> bool {
+        self.busy.contains_key(location)
             || self.sessions.values().any(|session| {
-                session.sources.iter().any(|running| {
-                !running.dead
-                    && matches!(&running.source.location, Location::Server(name) if name == server)
-            })
+                session
+                    .sources
+                    .iter()
+                    .any(|running| !running.dead && running.source.location == *location)
             })
     }
 
@@ -393,7 +415,7 @@ impl Core {
         let mut unwanted: Vec<u64> = self
             .questions
             .iter()
-            .filter(|(_, (server, _))| !self.wanted(server))
+            .filter(|(_, (location, _))| !self.wanted(location))
             .map(|(id, _)| *id)
             .collect();
         unwanted.sort();
@@ -983,10 +1005,16 @@ impl Core {
             } => self.add_files(project, paths, load),
             Command::AddRemote {
                 project,
-                server,
+                location,
                 sets,
                 load,
-            } => self.add_remote(project, server, sets, load),
+            } => self.add_remote(project, location, sets, load),
+            Command::AddFolder {
+                project,
+                location,
+                folder,
+                load,
+            } => self.add_folder(project, location, &folder, load),
             Command::ListServers => {
                 let known = self.spawner.connections.known();
                 self.send(Update::Servers(known));
@@ -999,17 +1027,29 @@ impl Core {
                     Ok(Update::Connected(name))
                 });
             }
+            Command::ConnectBucket(bucket) => {
+                let name = bucket.name.clone();
+                let location = Location::Cloud(name.clone());
+                self.spawner.connections.close(&location);
+                self.spawner.connections.add_bucket(bucket);
+                self.work(location.clone(), move |connections| {
+                    connections.place(&location)?;
+                    Ok(Update::BucketConnected(name))
+                });
+            }
             Command::Browse { location, folder } => {
                 self.work(location.clone(), move |connections| {
                     let place = connections.place(&location)?;
-                    let files = place.list(&folder).inspect_err(|problem| {
+                    let listed = place.browse(&folder).inspect_err(|problem| {
                         if problem.kind.can_retry() {
                             connections.forget(&location, &place);
                         }
                     })?;
                     Ok(Update::Folder {
                         location,
-                        sets: group_files(files),
+                        folder,
+                        folders: listed.folders,
+                        sets: group_files(listed.files),
                     })
                 });
             }
@@ -1033,12 +1073,9 @@ impl Core {
         location: Location,
         task: impl FnOnce(&Connections) -> Result<Update, Problem> + Send + 'static,
     ) {
-        let server = match location {
-            Location::Server(name) => Some(name),
-            Location::ThisComputer => None,
-        };
-        if let Some(server) = &server {
-            *self.busy.entry(server.clone()).or_default() += 1;
+        let location = (location != Location::ThisComputer).then_some(location);
+        if let Some(location) = &location {
+            *self.busy.entry(location.clone()).or_default() += 1;
         }
         let connections = self.spawner.connections.clone();
         let events = self.spawner.events.clone();
@@ -1057,7 +1094,7 @@ impl Core {
                     session: None,
                     problem,
                 });
-            let _ = events.send(Event::Done { server, update });
+            let _ = events.send(Event::Done { location, update });
         });
     }
 
@@ -1202,8 +1239,20 @@ impl Core {
         });
         let keeps_past = matches!(
             change,
-            Change::RenameProject(..) | Change::SetHistory(_) | Change::ForgetServer(_)
+            Change::RenameProject(..)
+                | Change::SetHistory(_)
+                | Change::ForgetServer(_)
+                | Change::ForgetBucket(_)
         );
+        let dropped_bucket = match &change {
+            Change::ForgetBucket(name) => self
+                .workspace
+                .buckets
+                .iter()
+                .find(|bucket| bucket.name == *name)
+                .cloned(),
+            _ => None,
+        };
         let forgotten = match &change {
             Change::ForgetServer(name) => self
                 .workspace
@@ -1232,6 +1281,12 @@ impl Core {
         }
         if let Some(server) = forgotten {
             self.spawner.connections.replace(&[server], &[]);
+        }
+        if let Some(bucket) = dropped_bucket {
+            if let Err(problem) = self.spawner.connections.forget_bucket(&bucket) {
+                self.problem(problem);
+            }
+            self.past = None;
         }
         self.changed();
         self.follow_workspace(format_changed);
@@ -1325,10 +1380,8 @@ impl Core {
         });
         self.finish_earlier(id);
         self.check_ready(id);
-        if let Location::Server(name) = location
-            && !self.wanted(&name)
-        {
-            self.spawner.connections.close(&name);
+        if location != Location::ThisComputer && !self.wanted(&location) {
+            self.spawner.connections.close(&location);
         }
         self.withdraw_questions();
     }
@@ -1406,7 +1459,13 @@ impl Core {
         self.added(project, added);
     }
 
-    fn add_remote(&mut self, project: ProjectId, server: String, sets: Vec<FileSet>, load: Load) {
+    fn add_remote(
+        &mut self,
+        project: ProjectId,
+        location: Location,
+        sets: Vec<FileSet>,
+        load: Load,
+    ) {
         let mut added = Vec::new();
         for set in sets {
             let folder = set
@@ -1414,16 +1473,26 @@ impl Core {
                 .first()
                 .and_then(|file| file.path.rsplit_once('/'))
                 .map_or("", |(folder, _)| folder);
-            let location = Location::Server(server.clone());
             match self
                 .workspace
-                .add_source(project, location, folder, &set.name, load)
+                .add_source(project, location.clone(), folder, &set.name, load)
             {
                 Ok(id) => added.push(id),
                 Err(problem) => self.problem(problem),
             }
         }
         self.added(project, added);
+    }
+
+    fn add_folder(&mut self, project: ProjectId, location: Location, folder: &str, load: Load) {
+        let folder = folder.trim_end_matches('/');
+        match self
+            .workspace
+            .add_source(project, location, folder, EVERY_FILE, load)
+        {
+            Ok(id) => self.added(project, vec![id]),
+            Err(problem) => self.problem(problem),
+        }
     }
 
     fn added(&mut self, project: ProjectId, sources: Vec<SourceId>) {
